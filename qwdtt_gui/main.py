@@ -1066,6 +1066,11 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     def _refresh_creds_worker(self, h: str) -> None:
+        # ВАЖНО: функция крутится в отдельном потоке, а GTK не потокобезопасен.
+        # Поэтому все записи в журнал — только через GLib.idle_add.
+        def log(msg: str) -> None:
+            GLib.idle_add(self._append_log, msg)
+
         profile = self._profile
         if profile is None:
             self._inflight_vk.discard(h)
@@ -1077,21 +1082,21 @@ class MainWindow(Gtk.ApplicationWindow):
                 self.joiner.session = self.vk_tab.get_session() or self.joiner.session
                 creds = self.joiner.fetch(h, profile.device_id_for(h))
                 if not self.client.send(VkJoiner.encode_line(h, creds)):
-                    self._append_log("[GUI] клиент уже остановлен — creds не отправлены")
+                    log("[GUI] клиент уже остановлен — creds не отправлены")
                     break
                 ms = self.joiner.last_fetch_ms.get(h, 0)
-                self._append_log(f"[GUI] TURN-creds обновлены для {h[:8]}… за {ms} мс")
+                log(f"[GUI] TURN-creds обновлены для {h[:8]}… за {ms} мс")
                 break
             except VkAuthError as exc:
-                self._append_log(f"[GUI] VK: {exc} (попытка {attempt}/4)")
+                log(f"[GUI] VK: {exc} (попытка {attempt}/4)")
                 time.sleep(15)
             except Exception as exc:  # noqa: BLE001
-                self._append_log(f"[GUI] ошибка обновления creds: {exc} "
-                                 f"(попытка {attempt}/4)")
+                log(f"[GUI] ошибка обновления creds: {exc} "
+                    f"(попытка {attempt}/4)")
                 time.sleep(15)
         else:
             if self.client.is_running:
-                self._append_log("[GUI] не удалось получить creds — отменяю ожидание")
+                log("[GUI] не удалось получить creds — отменяю ожидание")
                 self.client.send(f"TURN_CREDS|error:{h}")
         self._inflight_vk.discard(h)
         GLib.idle_add(self._update_creds_label)
