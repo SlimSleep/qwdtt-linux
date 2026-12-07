@@ -28,12 +28,12 @@ GUI — только обёртка, ей нужен бинарник `wdtt-clie
 2. рядом с репозиторием: `../wdtt-client` и `./wdtt-client`;
 3. `~/.local/bin/wdtt-client`, `/usr/local/bin/`, `/usr/bin/`, `$PATH`.
 
-Скачать бинарник можно с **GitHub Releases** репозитория:
+Скачать бинарник можно с **[GitHub Releases](https://github.com/SlimSleep/qwdtt-linux/releases)**:
 
 ```bash
 mkdir -p ~/.local/bin
-# <URL_ASSET> подставить из страницы Releases
-curl -fL -o ~/.local/bin/wdtt-client <URL_ASSET>
+curl -fL -o ~/.local/bin/wdtt-client \
+  https://github.com/SlimSleep/qwdtt-linux/releases/download/v1.0.0/wdtt-client
 chmod +x ~/.local/bin/wdtt-client
 ```
 
