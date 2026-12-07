@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Заглушка wdtt-client для проверки супервизора GUI (без сети и без VK)."""
+import sys
+import time
+
+print("[КЛИЕНТ] stub args:", " ".join(sys.argv[1:]), flush=True)
+print("[СТАТИСТИКА] Активных: 3 | Трафик: 1.25 МБ | ↓1.00 МБ / ↑0.25 МБ", flush=True)
+print("VK_AUTH_REQUIRED|STUBHASH123", flush=True)
+
+# Ждём TURN_CREDS от GUI
+deadline = time.time() + 20
+line = ""
+while time.time() < deadline:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    print(f"[STDIN] {line[:80]}", flush=True)
+    if line.startswith("TURN_CREDS|"):
+        break
+
+print("CAPTCHA_SOLVE|auto|https://id.vk.ru/captcha|x", flush=True)
+deadline = time.time() + 20
+while time.time() < deadline:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    print(f"[STDIN] {line[:80]}", flush=True)
+    if line.startswith("CAPTCHA_RESULT|"):
+        break
+
+print("[КОНФИГ] Сохранён в wg-turn.conf", flush=True)
+print("[СТАТИСТИКА] Активных: 5 | Трафик: 2.50 МБ | ↓2.00 МБ / ↑0.50 МБ", flush=True)
+
+deadline = time.time() + 60
+while time.time() < deadline:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    if line.strip() == "STOP":
+        print("[КЛИЕНТ] остановлен по STOP", flush=True)
+        sys.exit(0)
+print("[КЛИЕНТ] stub завершён", flush=True)

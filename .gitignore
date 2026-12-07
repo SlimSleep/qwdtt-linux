@@ -1,0 +1,22 @@
+# ── Мусор Python ────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ── Личное: сюда никто не должен ничего класть ──────────────────────────────
+# Профили, куки VK и TURN-creds живут в ~/.config/qwdtt-gui/ и
+# ~/.local/share/qwdtt-gui/ — вне репозитория. На всякий случай:
+profiles.json
+vk-session.json
+vk-creds.json
+machine-id
+
+# ── Рабочие артефакты ───────────────────────────────────────────────────────
+*.log
+wg-turn.conf
+cookies.sqlite
+
+# ── Бинарник клиента (25 МБ) — только GitHub Releases ───────────────────────
+wdtt-client

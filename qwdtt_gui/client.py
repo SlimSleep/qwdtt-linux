@@ -1,0 +1,163 @@
+"""Супервизор wdtt-client: запуск, разбор stdout, запись команд в stdin."""
+from __future__ import annotations
+
+import re
+import subprocess
+import threading
+from pathlib import Path
+
+from gi.repository import GLib, GObject
+
+# [СТАТИСТИКА] Активных: 8 | Трафик: 12.34 МБ | ↓10.00 МБ / ↑2.34 МБ
+STATS_RE = re.compile(
+    r"\[СТАТИСТИКА\]\s*Активных:\s*(\d+)\s*\|\s*Трафик:\s*([\d.]+)\s*МБ\s*"
+    r"\|\s*↓([\d.]+)\s*МБ\s*/\s*↑([\d.]+)\s*МБ"
+)
+
+CONFIG_SAVED_MARK = "[КОНФИГ] Сохранён в wg-turn.conf"
+
+
+class ClientSupervisor(GObject.Object):
+    """Один запущенный wdtt-client. Сигналы приходят в главном потоке GLib."""
+
+    __gsignals__ = {
+        # обычная строка журнала
+        "line": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # {"active": int, "total": float, "down": float, "up": float}
+        "stats": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
+        # клиент просит свежие TURN-creds для хеша
+        "vk-auth": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # CAPTCHA_SOLVE|<mode>|<redirect_uri>|<session_token>
+        "captcha": (GObject.SignalFlags.RUN_FIRST, None, (str, str, str)),
+        # VK отключил анонимные звонки — нужен аккаунт
+        "anon-disabled": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # клиент сохранил wg-turn.conf (путь)
+        "config-saved": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # клиент завершился (код возврата)
+        "exited": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.proc: subprocess.Popen | None = None
+        self.cwd: Path | None = None
+        self._stdin_lock = threading.Lock()
+        self._reader: threading.Thread | None = None
+
+    # ── Запуск / остановка ──────────────────────────────────────────────────
+
+    @property
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, argv: list[str], cwd: Path) -> bool:
+        if self.is_running:
+            return False
+        self.cwd = Path(cwd)
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                cwd=str(self.cwd),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as exc:
+            self.emit("line", f"[GUI] Не удалось запустить клиент: {exc}")
+            self.proc = None
+            return False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        return True
+
+    def _read_loop(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for raw in proc.stdout:
+                line = raw.rstrip("\n")
+                GLib.idle_add(self._handle_line, line)
+        finally:
+            code = proc.wait()
+            GLib.idle_add(self._handle_exit, code)
+
+    def stop(self, timeout: float = 6.0) -> None:
+        """Мягкая остановка: STOP → ожидание → terminate → kill."""
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            self.send("STOP")
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+    def send(self, command: str) -> bool:
+        proc = self.proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return False
+        with self._stdin_lock:
+            try:
+                proc.stdin.write(command.rstrip("\n") + "\n")
+                proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    # ── Разбор stdout (главный поток) ───────────────────────────────────────
+
+    def _handle_line(self, line: str) -> bool:
+        m = STATS_RE.search(line)
+        if m:
+            self.emit("stats", {
+                "active": int(m.group(1)),
+                "total": float(m.group(2)),
+                "down": float(m.group(3)),
+                "up": float(m.group(4)),
+            })
+            return False  # статистику в журнал не дублируем
+
+        if line.startswith("VK_AUTH_REQUIRED|"):
+            h = line[len("VK_AUTH_REQUIRED|"):].strip()
+            if h:
+                self.emit("vk-auth", h)
+            return False
+
+        if line.startswith("CAPTCHA_SOLVE|"):
+            parts = line[len("CAPTCHA_SOLVE|"):].split("|", 2)
+            if len(parts) == 3:
+                self.emit("captcha", parts[0], parts[1], parts[2])
+            elif len(parts) == 2:
+                self.emit("captcha", "selected", parts[0], parts[1])
+            else:
+                self.send("CAPTCHA_RESULT|error:invalid CAPTCHA_SOLVE format")
+            return False
+
+        if line.startswith("VK_ANON_DISABLED|"):
+            self.emit("anon-disabled", line[len("VK_ANON_DISABLED|"):].strip())
+            return False
+
+        if CONFIG_SAVED_MARK in line and self.cwd is not None:
+            self.emit("config-saved", str(self.cwd / "wg-turn.conf"))
+
+        if line.strip():
+            self.emit("line", line)
+        return False
+
+    def _handle_exit(self, code: int) -> bool:
+        self.emit("exited", code)
+        return False

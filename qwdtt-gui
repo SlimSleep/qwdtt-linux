@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# qWDTT GUI — точка входа.
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m qwdtt_gui.main "$@"

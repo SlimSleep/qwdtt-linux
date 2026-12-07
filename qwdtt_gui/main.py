@@ -1,0 +1,1290 @@
+"""Главное окно qWDTT GUI: подключение, VK, профили, журнал."""
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("WebKit2", "4.1")
+
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from . import paths  # noqa: E402
+from .client import ClientSupervisor  # noqa: E402
+from .profiles import (Profile, ProfileStore, build_link,  # noqa: E402
+                       derived_profile, parse_any_link)
+from .vkapi import VkAuthError, VkJoiner, VkSession, fetch_all  # noqa: E402
+from .vpn import (WG_QUICK, bypass_ips, check_bypass, interface_exists,  # noqa: E402
+                  prepare_wg_conf, wg_down, wg_up)
+from .webview import VkTab  # noqa: E402
+
+PAGE_CONNECT = 0
+PAGE_VK = 1
+PAGE_PROFILES = 2
+PAGE_LOG = 3
+
+LOG_TAG_COLORS = {
+    "err": "#c0392b",
+    "warn": "#d35400",
+    "gui": "#2c3e50",
+    "vk": "#27ae60",
+}
+
+# Постоянный журнал на диске: in-memory буфер теряется при выходе,
+# а без него невозможно разобрать, почему сессия оборвалась.
+LOG_FILE = paths.DATA_DIR / "gui.log"
+LOG_FILE_MAX = 512 * 1024          # ротация после 512 КБ
+_log_file_lock = threading.Lock()
+
+# Python-стек на фатальных сигналах. Падения GTK/WebKit (SIGSEGV) дают
+# только C-стек в coredump — без этого файла непонятно, какой обработчик
+# GTK был на стеке в момент сбоя.
+CRASH_FILE = paths.DATA_DIR / "crash.log"
+
+
+def _enable_crash_log() -> None:
+    import faulthandler
+
+    try:
+        if CRASH_FILE.exists() and CRASH_FILE.stat().st_size > 256 * 1024:
+            CRASH_FILE.unlink()
+        fh = open(CRASH_FILE, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=fh, all_threads=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _persist_log(stamp: str, text: str) -> None:
+    """Дописать строку в gui.log (с ротацией). Ошибки файла не должны
+    ронять GUI — поэтому весь блок под try/except."""
+    try:
+        with _log_file_lock:
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_FILE_MAX:
+                rotated = LOG_FILE.with_suffix(".log.1")
+                try:
+                    rotated.unlink(missing_ok=True)
+                    LOG_FILE.replace(rotated)
+                except OSError:
+                    pass
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(f"{stamp}  {text}\n")
+    except Exception:  # noqa: BLE001 — журнал не должен ломать приложение
+        pass
+
+
+# ── Вспомогательные виджеты ──────────────────────────────────────────────────
+
+def _log_view() -> tuple[Gtk.TextView, Gtk.TextBuffer, Gtk.ScrolledWindow]:
+    view = Gtk.TextView()
+    view.set_editable(False)
+    view.set_cursor_visible(False)
+    view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    try:
+        css = Gtk.CssProvider()
+        css.load_from_data(b"textview { font-family: Monospace; font-size: 9pt; }")
+        view.get_style_context().add_provider(
+            css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    except Exception:  # noqa: BLE001
+        pass
+    buf = view.get_buffer()
+    for name, color in LOG_TAG_COLORS.items():
+        buf.create_tag(name, foreground=color)
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    scrolled.add(view)
+    return view, buf, scrolled
+
+
+def _error_dialog(parent: Gtk.Window, title: str, text: str) -> None:
+    dlg = Gtk.MessageDialog(
+        transient_for=parent,
+        flags=Gtk.DialogFlags.MODAL,
+        message_type=Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.CLOSE,
+        text=title,
+    )
+    dlg.format_secondary_text(text[:4000])
+    dlg.run()
+    dlg.destroy()
+
+
+def _info_dialog(parent: Gtk.Window, title: str, text: str) -> None:
+    dlg = Gtk.MessageDialog(
+        transient_for=parent,
+        flags=Gtk.DialogFlags.MODAL,
+        message_type=Gtk.MessageType.INFO,
+        buttons=Gtk.ButtonsType.OK,
+        text=title,
+    )
+    dlg.format_secondary_text(text[:4000])
+    dlg.run()
+    dlg.destroy()
+
+
+# ── Окно ─────────────────────────────────────────────────────────────────────
+
+class MainWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title="qWDTT — VPN через VK TURN")
+        self.set_default_size(1000, 700)
+        self.set_icon_name("network-vpn-symbolic")
+
+        paths.ensure_dirs()
+
+        self.store = ProfileStore()
+        self.joiner = VkJoiner(session=VkSession.load(paths.VK_SESSION_FILE))
+        self.client = ClientSupervisor()
+
+        self._profile: Profile | None = None
+        self._connecting = False
+        self._stopping = False
+        self._user_disconnect = False
+        self._wg_conf: Path | None = None
+        self._wg_we_up = False
+        self._wg_up_started = False
+        self._inflight_vk: set[str] = set()
+        self._log_lines: deque[str] = deque(maxlen=500)
+        self._form_loading = False
+        self._shutting_down = False
+
+        self._build_ui()
+        self._wire_signals()
+        self._refresh_profile_combo()
+        self._load_active_profile_to_form()
+
+        # Туннель мог остаться от прошлого запуска.
+        if interface_exists():
+            self._wg_we_up = True
+            self._wg_conf = paths.run_dir_for(self.store.active_id) / "wg-turn.conf"
+            self.lbl_tunnel.set_text("wg-turn поднят (с прошлого запуска)")
+            self._set_state("Туннель активен")
+        else:
+            self.lbl_tunnel.set_text("wg-turn не поднят")
+
+        self._creds_updater = GLib.timeout_add_seconds(5, self._update_creds_label)
+        self.show_all()          # GTK3: без этого виджеты остаются скрытыми
+        self.btn_copy_socks.hide()
+
+    # ── Построение UI ───────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title("qWDTT")
+        header.set_subtitle("VPN через TURN-звонки VK")
+        self.set_titlebar(header)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(outer)
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        outer.pack_start(self.notebook, True, True, 0)
+
+        self.notebook.append_page(self._build_connect_page(),
+                                  Gtk.Label(label="Подключение"))
+        self.vk_tab = VkTab()
+        self.notebook.append_page(self.vk_tab, Gtk.Label(label="VK"))
+        self.notebook.append_page(self._build_profiles_page(),
+                                  Gtk.Label(label="Профили"))
+        self.notebook.append_page(self._build_log_page(),
+                                  Gtk.Label(label="Журнал"))
+
+        # Нижняя строка состояния
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bar.set_border_width(6)
+        self.status_state = Gtk.Label(label="Отключено", xalign=0)
+        self.status_state.set_hexpand(True)
+        self.status_stats = Gtk.Label(label="")
+        bar.pack_start(self.status_state, True, True, 0)
+        bar.pack_end(self.status_stats, False, False, 0)
+        outer.pack_end(bar, False, False, 0)
+
+        self.connect("delete-event", self._on_delete_event)
+
+    def _build_connect_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_border_width(12)
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(8)
+        page.pack_start(grid, False, False, 0)
+
+        # Профиль
+        grid.attach(Gtk.Label(label="Профиль:", xalign=0), 0, 0, 1, 1)
+        self.combo_profile = Gtk.ComboBoxText()
+        self.combo_profile.set_hexpand(True)
+        self.combo_profile.connect("changed", self._on_profile_combo_changed)
+        grid.attach(self.combo_profile, 1, 0, 1, 1)
+        btn_profiles = Gtk.Button(label="Профили…")
+        btn_profiles.connect("clicked",
+                             lambda *_: self.notebook.set_current_page(PAGE_PROFILES))
+        grid.attach(btn_profiles, 2, 0, 1, 1)
+
+        # Режим
+        grid.attach(Gtk.Label(label="Режим:", xalign=0), 0, 1, 1, 1)
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.radio_vpn = Gtk.RadioButton.new_with_label_from_widget(
+            None, "Системный VPN (wg-quick, нужен пароль root)")
+        self.radio_socks = Gtk.RadioButton.new_with_label_from_widget(
+            self.radio_vpn, "SOCKS5-прокси (без root)")
+        self.radio_vpn.connect("toggled", self._on_mode_toggled)
+        mode_box.pack_start(self.radio_vpn, False, False, 0)
+        mode_box.pack_start(self.radio_socks, False, False, 0)
+        grid.attach(mode_box, 1, 1, 2, 1)
+
+        # Кнопка подключения
+        self.btn_connect = Gtk.Button(label="Подключить")
+        self.btn_connect.get_style_context().add_class("suggested-action")
+        self.btn_connect.set_size_request(220, 40)
+        self.btn_connect.connect("clicked", self._on_connect_clicked)
+        grid.attach(self.btn_connect, 0, 2, 1, 1)
+
+        self.lbl_state = Gtk.Label(label="Готово к подключению", xalign=0)
+        self.lbl_state.set_hexpand(True)
+        self.lbl_state.set_line_wrap(True)
+        grid.attach(self.lbl_state, 1, 2, 2, 1)
+
+        # Статус
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        page.pack_start(sep, False, False, 0)
+
+        info = Gtk.Grid()
+        info.set_column_spacing(12)
+        info.set_row_spacing(6)
+        page.pack_start(info, False, False, 0)
+
+        info.attach(Gtk.Label(label="Состояние:", xalign=0), 0, 0, 1, 1)
+        self.lbl_conn_state = Gtk.Label(label="не подключено", xalign=0)
+        info.attach(self.lbl_conn_state, 1, 0, 2, 1)
+
+        info.attach(Gtk.Label(label="Активных:", xalign=0), 0, 1, 1, 1)
+        self.lbl_active = Gtk.Label(label="0", xalign=0)
+        info.attach(self.lbl_active, 1, 1, 2, 1)
+
+        info.attach(Gtk.Label(label="Трафик:", xalign=0), 0, 2, 1, 1)
+        self.lbl_traffic = Gtk.Label(label="↓0.00 МБ / ↑0.00 МБ", xalign=0)
+        info.attach(self.lbl_traffic, 1, 2, 2, 1)
+
+        info.attach(Gtk.Label(label="Туннель:", xalign=0), 0, 3, 1, 1)
+        tunnel_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.lbl_tunnel = Gtk.Label(label="—", xalign=0)
+        tunnel_box.pack_start(self.lbl_tunnel, True, True, 0)
+        self.btn_copy_socks = Gtk.Button(label="Копировать SOCKS5")
+        self.btn_copy_socks.set_no_show_all(True)
+        self.btn_copy_socks.connect("clicked", self._on_copy_socks)
+        tunnel_box.pack_start(self.btn_copy_socks, False, False, 0)
+        info.attach(tunnel_box, 1, 3, 2, 1)
+
+        info.attach(Gtk.Label(label="TURN-creds:", xalign=0), 0, 4, 1, 1)
+        self.lbl_creds = Gtk.Label(label="—", xalign=0)
+        info.attach(self.lbl_creds, 1, 4, 2, 1)
+
+        # Превью журнала
+        page.pack_start(Gtk.Label(label="Последние события:", xalign=0), False, False, 0)
+        self.view_preview, self.buf_preview, scr_preview = _log_view()
+        scr_preview.set_size_request(-1, 190)
+        page.pack_start(scr_preview, True, True, 0)
+
+        return page
+
+    def _build_profiles_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        page.set_border_width(12)
+
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        left.set_size_request(240, -1)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-selected", self._on_profile_row_selected)
+        scrolled.add(self.listbox)
+        left.pack_start(scrolled, True, True, 0)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, handler in (("Новый", self._on_profile_new),
+                               ("Удалить", self._on_profile_delete)):
+            b = Gtk.Button(label=label)
+            b.connect("clicked", handler)
+            btn_box.pack_start(b, True, True, 0)
+        left.pack_start(btn_box, False, False, 0)
+        page.pack_start(left, False, False, 0)
+
+        # Форма
+        form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        form_scroll = Gtk.ScrolledWindow()
+        form_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        form_scroll.add(form_box)
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(6)
+
+        # ── Главное действие: вставить ссылку ───────────────────────────────
+        link_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.entry_link = Gtk.Entry()
+        self.entry_link.set_hexpand(True)
+        self.entry_link.set_placeholder_text(
+            "Ссылка на звонок VK или qwdtt://config?… — и нажмите Enter")
+        self.entry_link.connect("activate", self._on_profile_link_apply)
+        btn_apply = Gtk.Button(label="Вставить")
+        btn_apply.get_style_context().add_class("suggested-action")
+        btn_apply.connect("clicked", self._on_profile_link_apply)
+        link_box.pack_start(self.entry_link, True, True, 0)
+        link_box.pack_start(btn_apply, False, False, 0)
+        form_box.pack_start(link_box, False, False, 0)
+
+        lbl_hint = Gtk.Label(xalign=0)
+        lbl_hint.set_line_wrap(True)
+        lbl_hint.set_markup(
+            "<small>Одна ссылка = один профиль. Сервер, пароль и настройки "
+            "берутся из текущего профиля — заполнять руками не нужно.</small>")
+        form_box.pack_start(lbl_hint, False, False, 0)
+
+        form_box.pack_start(grid, False, False, 0)
+
+        def row(r: int, title: str, widget: Gtk.Widget) -> None:
+            grid.attach(Gtk.Label(label=title, xalign=0), 0, r, 1, 1)
+            grid.attach(widget, 1, r, 1, 1)
+
+        self.entry_name = Gtk.Entry()
+        row(0, "Название:", self.entry_name)
+
+        self.entry_peer = Gtk.Entry()
+        self.entry_peer.set_placeholder_text("host:порт (например node.example.ru:56000)")
+        row(1, "Сервер:", self.entry_peer)
+
+        pass_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.entry_password = Gtk.Entry()
+        self.entry_password.set_visibility(False)
+        self.entry_password.set_hexpand(True)
+        chk = Gtk.CheckButton(label="показать")
+        chk.connect("toggled",
+                    lambda c: self.entry_password.set_visibility(c.get_active()))
+        pass_box.pack_start(self.entry_password, True, True, 0)
+        pass_box.pack_start(chk, False, False, 0)
+        row(2, "Пароль:", pass_box)
+
+        self.view_hashes = Gtk.TextView()
+        self.view_hashes.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.view_hashes.set_monospace(True)
+        hash_scr = Gtk.ScrolledWindow()
+        hash_scr.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        hash_scr.set_size_request(-1, 68)
+        hash_scr.add(self.view_hashes)
+        row(3, "Хеши VK-звонков:", hash_scr)
+
+        advanced = Gtk.Grid()
+        advanced.set_column_spacing(10)
+        advanced.set_row_spacing(6)
+        row(4, "Дополнительно:", advanced)
+
+        self.spin_workers = Gtk.SpinButton.new_with_range(1, 64, 1)
+        advanced.attach(Gtk.Label(label="Потоков:", xalign=0), 0, 0, 1, 1)
+        advanced.attach(self.spin_workers, 1, 0, 1, 1)
+
+        self.spin_per_hash = Gtk.SpinButton.new_with_range(1, 10, 1)
+        advanced.attach(Gtk.Label(label="На ссылку:", xalign=0), 2, 0, 1, 1)
+        advanced.attach(self.spin_per_hash, 3, 0, 1, 1)
+
+        self.spin_port = Gtk.SpinButton.new_with_range(1, 65535, 1)
+        advanced.attach(Gtk.Label(label="Лок. порт:", xalign=0), 0, 1, 1, 1)
+        advanced.attach(self.spin_port, 1, 1, 1, 1)
+
+        self.entry_socks = Gtk.Entry()
+        self.entry_socks.set_placeholder_text("127.0.0.1:1080")
+        advanced.attach(Gtk.Label(label="SOCKS5:", xalign=0), 2, 1, 1, 1)
+        advanced.attach(self.entry_socks, 3, 1, 1, 1)
+
+        self.combo_obfs = Gtk.ComboBoxText()
+        for v, t in (("audio", "audio"), ("video", "video")):
+            self.combo_obfs.append(v, t)
+        advanced.attach(Gtk.Label(label="Маскировка:", xalign=0), 0, 2, 1, 1)
+        advanced.attach(self.combo_obfs, 1, 2, 1, 1)
+
+        self.entry_dns = Gtk.Entry()
+        self.entry_dns.set_placeholder_text("yandex")
+        advanced.attach(Gtk.Label(label="DNS VK:", xalign=0), 2, 2, 1, 1)
+        advanced.attach(self.entry_dns, 3, 2, 1, 1)
+
+        self.entry_turn_port = Gtk.Entry()
+        self.entry_turn_port.set_placeholder_text("пусто = из creds VK")
+        advanced.attach(Gtk.Label(label="Порт TURN:", xalign=0), 0, 3, 1, 1)
+        advanced.attach(self.entry_turn_port, 1, 3, 1, 1)
+
+        self.combo_turn_tp = Gtk.ComboBoxText()
+        for v, t in (("", "авто (udp)"), ("udp", "udp"), ("tcp", "tcp")):
+            self.combo_turn_tp.append(v, t)
+        advanced.attach(Gtk.Label(label="Транспорт:", xalign=0), 2, 3, 1, 1)
+        advanced.attach(self.combo_turn_tp, 3, 3, 1, 1)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for label, handler, css in (
+            ("Сохранить", self._on_profile_save, "suggested-action"),
+            ("Импорт ссылки", self._on_profile_import, None),
+            ("Экспорт ссылки", self._on_profile_export, None),
+        ):
+            b = Gtk.Button(label=label)
+            if css:
+                b.get_style_context().add_class(css)
+            b.connect("clicked", handler)
+            btn_row.pack_start(b, False, False, 0)
+        form_box.pack_start(btn_row, False, False, 0)
+
+        page.pack_start(form_scroll, True, True, 0)
+        return page
+
+    def _build_log_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_border_width(12)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_clear = Gtk.Button(label="Очистить")
+        btn_clear.connect("clicked", lambda *_: self._clear_log())
+        self.chk_autoscroll = Gtk.CheckButton(label="Автопрокрутка")
+        self.chk_autoscroll.set_active(True)
+        bar.pack_start(btn_clear, False, False, 0)
+        bar.pack_start(self.chk_autoscroll, False, False, 0)
+        page.pack_start(bar, False, False, 0)
+
+        self.view_log, self.buf_log, scr = _log_view()
+        page.pack_start(scr, True, True, 0)
+        return page
+
+    # ── Сигналы ─────────────────────────────────────────────────────────────
+
+    def _wire_signals(self) -> None:
+        self.client.connect("line", lambda _c, line: self._append_log(line))
+        self.client.connect("stats", self._on_stats)
+        self.client.connect("vk-auth", self._on_vk_auth_required)
+        self.client.connect("captcha", self._on_captcha_request)
+        self.client.connect("anon-disabled", self._on_anon_disabled)
+        self.client.connect("config-saved", self._on_config_saved)
+        self.client.connect("exited", self._on_client_exited)
+        self.vk_tab.connect("session-changed", self._on_session_changed)
+        self.vk_tab.connect("config-link", self._on_config_link)
+
+    # ── Журнал ──────────────────────────────────────────────────────────────
+
+    def _append_log(self, text: str) -> bool:
+        text = str(text)
+        if len(text) > 2000:
+            text = text[:2000] + " …"
+        stamp = time.strftime("%H:%M:%S")
+        self._log_lines.append(f"{stamp}  {text}")
+        _persist_log(stamp, text)
+
+        tag = None
+        low = text.lower()
+        if any(s in low for s in ("ошибк", "error", "failed", "panic", "fatal")):
+            tag = "err"
+        elif "warn" in low or "предупрежд" in low:
+            tag = "warn"
+        elif text.startswith("[GUI]"):
+            tag = "gui"
+        elif "[КАПЧА]" in text or "[VK Auth]" in text or "[VK" in text:
+            tag = "vk"
+
+        line = f"{stamp}  {text}\n"
+        end = self.buf_log.get_end_iter()
+        if tag:
+            self.buf_log.insert_with_tags_by_name(end, line, tag)
+        else:
+            self.buf_log.insert(end, line)
+        if self.chk_autoscroll.get_active():
+            try:
+                self.view_log.scroll_to_iter(self.buf_log.get_end_iter(),
+                                             0.0, False, 0.0, 1.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+        preview = "".join(f"{l}\n" for l in list(self._log_lines)[-15:])
+        self.buf_preview.set_text(preview)
+        return False
+
+    def _clear_log(self) -> None:
+        self.buf_log.set_text("")
+        self._log_lines.clear()
+        self.buf_preview.set_text("")
+
+    # ── Состояние / статистика ──────────────────────────────────────────────
+
+    def _set_state(self, text: str) -> None:
+        self.lbl_state.set_text(text)
+        self.status_state.set_text(text)
+        self.lbl_conn_state.set_text(text)
+
+    def _on_stats(self, _client, data: dict) -> None:
+        self.lbl_active.set_text(str(data["active"]))
+        traffic = f"↓{data['down']:.2f} МБ / ↑{data['up']:.2f} МБ"
+        self.lbl_traffic.set_text(traffic)
+        self.status_stats.set_text(f"активных: {data['active']}  {traffic}")
+
+    def _update_creds_label(self) -> bool:
+        lines = self.joiner.status_lines()
+        self.lbl_creds.set_text("  |  ".join(lines) if lines else "—")
+        return True
+
+    # ── Профили: combo / форма ──────────────────────────────────────────────
+
+    def _refresh_profile_combo(self) -> None:
+        """Перестроить выпадающий список. Гасит «changed»: иначе выборка
+        запускает полную перестройку формы и списка прямо внутри
+        remove_all()/append() — GTK падает (SIGSEGV)."""
+        was = self._form_loading
+        self._form_loading = True
+        try:
+            self.combo_profile.remove_all()
+            for p in self.store.profiles:
+                self.combo_profile.append(p.id, p.name)
+            if self.store.active_id:
+                self.combo_profile.set_active_id(self.store.active_id)
+        finally:
+            self._form_loading = was
+
+    def _on_profile_combo_changed(self, combo: Gtk.ComboBoxText) -> None:
+        pid = combo.get_active_id()
+        if not pid or self._form_loading:
+            return
+        if pid != self.store.active_id:
+            self.store.active_id = pid
+            self.store.save()
+        profile = self.store.active
+        if profile:
+            self._load_form(profile)
+        # Список НЕ перестраиваем: мы можем быть внутри его row-selected.
+        self._select_listbox_row()
+
+    def _row_for(self, profile_id: str | None) -> Gtk.ListBoxRow | None:
+        for row in self.listbox.get_children():
+            if getattr(row, "profile_id", None) == profile_id:
+                return row
+        return None
+
+    def _select_listbox_row(self) -> None:
+        """Подвинуть выделение в списке, не трогая строки."""
+        row = self._row_for(self.store.active_id)
+        if row is None or self.listbox.get_selected_row() is row:
+            return
+        was = self._form_loading
+        self._form_loading = True
+        try:
+            self.listbox.select_row(row)
+        finally:
+            self._form_loading = was
+
+    def _refresh_listbox(self) -> None:
+        """Полная перестройка строк. Вызывать ТОЛЬКО извне обработчиков
+        listbox (сохранение/создание/удаление/импорт)."""
+        was = self._form_loading
+        self._form_loading = True
+        try:
+            for child in self.listbox.get_children():
+                self.listbox.remove(child)
+            for p in self.store.profiles:
+                row = Gtk.ListBoxRow()
+                row.profile_id = p.id  # type: ignore[attr-defined]
+                label = Gtk.Label(label=p.name, xalign=0)
+                label.set_margin_top(6)
+                label.set_margin_bottom(6)
+                label.set_margin_start(8)
+                label.set_margin_end(8)
+                row.add(label)
+                self.listbox.add(row)
+            self.listbox.show_all()
+            row = self._row_for(self.store.active_id)
+            if row is not None:
+                self.listbox.select_row(row)
+        finally:
+            self._form_loading = was
+
+    def _on_profile_row_selected(self, _listbox, row) -> None:
+        if row is None or self._form_loading:
+            return
+        pid = getattr(row, "profile_id", None)
+        profile = self.store.get(pid) if pid else None
+        if not profile:
+            return
+        if profile.id != self.store.active_id:
+            self.store.active_id = profile.id
+            self.store.save()
+        if self.combo_profile.get_active_id() != profile.id:
+            was = self._form_loading
+            self._form_loading = True
+            try:
+                self.combo_profile.set_active_id(profile.id)
+            finally:
+                self._form_loading = was
+        # Список НЕ перестраиваем: мы внутри row-selected этой же строки.
+        self._load_form(profile)
+
+    def _load_active_profile_to_form(self) -> None:
+        profile = self.store.active
+        if profile:
+            self._load_form(profile)
+        if self._row_for(self.store.active_id) is None:
+            self._refresh_listbox()
+        else:
+            self._select_listbox_row()
+
+    def _load_form(self, p: Profile) -> None:
+        self._form_loading = True
+        self.entry_name.set_text(p.name)
+        self.entry_peer.set_text(p.peer)
+        self.entry_password.set_text(p.password)
+        self.view_hashes.get_buffer().set_text(p.hashes)
+        self.spin_workers.set_value(p.workers)
+        self.spin_per_hash.set_value(p.account_per_hash)
+        self.spin_port.set_value(p.listen_port)
+        self.entry_socks.set_text(p.socks_addr)
+        self.combo_obfs.set_active_id(p.obfs if p.obfs in ("audio", "video") else "audio")
+        self.entry_dns.set_text(p.go_dns)
+        self.entry_turn_port.set_text(p.turn_port)
+        self.combo_turn_tp.set_active_id(p.turn_transport or "")
+        self.radio_vpn.set_active(p.mode != "socks")
+        self.radio_socks.set_active(p.mode == "socks")
+        self._form_loading = False
+
+    def _form_to_profile(self, p: Profile) -> Profile:
+        p.name = self.entry_name.get_text().strip() or "Без имени"
+        p.peer = self.entry_peer.get_text().strip()
+        p.password = self.entry_password.get_text()
+        buf = self.view_hashes.get_buffer()
+        p.hashes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        p.workers = int(self.spin_workers.get_value())
+        p.account_per_hash = int(self.spin_per_hash.get_value())
+        p.listen_port = int(self.spin_port.get_value())
+        p.socks_addr = self.entry_socks.get_text().strip() or "127.0.0.1:1080"
+        p.obfs = self.combo_obfs.get_active_id() or "audio"
+        p.go_dns = self.entry_dns.get_text().strip() or "yandex"
+        p.turn_port = self.entry_turn_port.get_text().strip()
+        p.turn_transport = self.combo_turn_tp.get_active_id() or ""
+        p.mode = "socks" if self.radio_socks.get_active() else "vpn"
+        return p
+
+    def _current_profile(self) -> Profile | None:
+        p = self.store.active
+        if p is None:
+            return None
+        return self._form_to_profile(p)
+
+    def _on_mode_toggled(self, *_args) -> None:
+        if self._form_loading:
+            return
+        p = self.store.active
+        if p is None:
+            return
+        p.mode = "socks" if self.radio_socks.get_active() else "vpn"
+        self.store.save()
+
+    # ── Кнопки профилей ─────────────────────────────────────────────────────
+
+    def _on_profile_new(self, *_args) -> None:
+        # Сервер/пароль/настройки переносим от текущего профиля:
+        # новый «ключ» должен отличаться только хешем звонка.
+        p = derived_profile(self.store.active, f"Профиль {len(self.store.profiles) + 1}")
+        self.store.add(p)
+        self._refresh_profile_combo()
+        self._refresh_listbox()
+        self._load_form(p)
+        self.entry_link.grab_focus()
+
+    def _on_profile_delete(self, *_args) -> None:
+        p = self.store.active
+        if p is None:
+            return
+        dlg = Gtk.MessageDialog(
+            transient_for=self, flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Удалить профиль «{p.name}»?")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.YES:
+            return
+        self.store.remove(p.id)
+        self._refresh_profile_combo()
+        self._refresh_listbox()
+        self._load_active_profile_to_form()
+
+    def _on_profile_save(self, *_args) -> None:
+        p = self._current_profile()
+        if p is None:
+            return
+        if not p.peer:
+            _error_dialog(self, "Нет адреса сервера", "Укажите адрес сервера: host:порт.")
+            return
+        self.store.update(p)
+        self._refresh_profile_combo()
+        self._refresh_listbox()
+        self._append_log(f"[GUI] Профиль «{p.name}» сохранён")
+
+    def _on_profile_import(self, *_args) -> None:
+        dlg = Gtk.Dialog(title="Импорт профиля", transient_for=self,
+                         flags=Gtk.DialogFlags.MODAL)
+        dlg.add_buttons(Gtk.ButtonsType.CANCEL, "Отмена",
+                        Gtk.ResponseType.OK, "Импорт")
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(10)
+        label = Gtk.Label(
+            label="Ссылка на звонок VK (https://vk.com/call/join/…), хеш звонка, "
+                  "короткий ключ wdtt://host:56000:56001:9000:пароль:хеш "
+                  "или полный ключ qwdtt://config?peer=…&pass=…&hashes=…",
+            xalign=0)
+        label.set_line_wrap(True)
+        entry = Gtk.Entry()
+        entry.set_width_chars(60)
+        box.pack_start(label, False, False, 0)
+        box.pack_start(entry, False, False, 0)
+        box.show_all()
+        resp = dlg.run()
+        text = entry.get_text()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        profile, err = parse_any_link(text, self.store.active)
+        if profile is None:
+            _error_dialog(self, "Не разобрана ссылка", err)
+            return
+        self._adopt_profile(profile)
+        self._append_log(f"[GUI] Импортирован профиль «{profile.name}»")
+
+    def _adopt_profile(self, profile: Profile) -> Profile:
+        """Добавить профиль либо обновить существующий с такими же хешами.
+
+        Повторная вставка той же ссылки не плодит дубликаты: хеши
+        объединяются, id и device_id текущего профиля сохраняются.
+        """
+        new_hashes = profile.hash_list()
+        target = None
+        if new_hashes:
+            for p in self.store.profiles:
+                if set(new_hashes) & set(p.hash_list()):
+                    target = p
+                    break
+        if target is None:
+            self.store.add(profile)
+            result = profile
+        else:
+            for f in ("peer", "password", "workers", "listen_port", "mode",
+                      "socks_addr", "account_per_hash", "obfs", "go_dns",
+                      "turn_port", "turn_transport", "diag_key"):
+                setattr(target, f, getattr(profile, f))
+            target.hashes = ",".join(dict.fromkeys(
+                target.hash_list() + profile.hash_list()))
+            self.store.update(target)
+            result = target
+        self._refresh_profile_combo()
+        self._refresh_listbox()
+        self._load_form(result)
+        return result
+
+    def _on_profile_link_apply(self, *_args) -> None:
+        text = self.entry_link.get_text().strip()
+        if not text:
+            _error_dialog(self, "Пустая ссылка",
+                          "Вставьте ссылку на звонок VK, wdtt://… или qwdtt://config?…")
+            return
+        profile, err = parse_any_link(text, self.store.active)
+        if profile is None:
+            _error_dialog(self, "Не разобрана ссылка", err)
+            return
+        before = {p.id for p in self.store.profiles}
+        result = self._adopt_profile(profile)
+        self.entry_link.set_text("")
+        mark = "создан" if result.id not in before else "обновлён"
+        self._append_log(f"[GUI] Профиль «{result.name}» {mark} из ссылки")
+        self.notebook.set_current_page(PAGE_PROFILES)
+
+    def _on_profile_export(self, *_args) -> None:
+        p = self._current_profile()
+        if p is None:
+            return
+        if not p.peer:
+            _error_dialog(self, "Нет адреса сервера", "Сначала заполните адрес сервера.")
+            return
+        link = build_link(p)
+        clipboard = Gdk.Display.get_default().get_clipboard()  # type: ignore[union-attr]
+        try:
+            clipboard.set_text(link, -1)
+            copied = "Ссылка скопирована в буфер обмена."
+        except Exception:  # noqa: BLE001
+            copied = "Скопируйте ссылку вручную."
+        _info_dialog(self, "Ссылка профиля", f"{link}\n\n{copied}")
+
+    # ── VK ──────────────────────────────────────────────────────────────────
+
+    def _on_session_changed(self, _tab, has_session: bool) -> None:
+        self.joiner.session = self.vk_tab.get_session()
+        if has_session:
+            self._append_log("[GUI] Сессия VK сохранена")
+        self._update_creds_label()
+
+    def _on_config_link(self, _tab, uri: str) -> None:
+        profile, err = parse_any_link(uri, self.store.active)
+        if profile is None:
+            _error_dialog(self, "Ссылка не разобрана", err)
+            return
+        dlg = Gtk.MessageDialog(
+            transient_for=self, flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Импортировать профиль «{profile.name}» ({profile.peer})?")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.YES:
+            self._adopt_profile(profile)
+            self.notebook.set_current_page(PAGE_PROFILES)
+
+    def _ensure_vk_session(self) -> bool:
+        session = self.vk_tab.get_session()
+        if session is None or session.is_empty:
+            _info_dialog(
+                self, "Нужен вход в VK",
+                "Без аккаунта VK нельзя получить TURN-креды.\n\n"
+                "Откройте вкладку VK, войдите в аккаунт и нажмите "
+                "«Сохранить сессию».")
+            self.notebook.set_current_page(PAGE_VK)
+            return False
+        if not session.logged_in:
+            dlg = Gtk.MessageDialog(
+                transient_for=self, flags=Gtk.DialogFlags.MODAL,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Похоже, вход в VK не выполнен")
+            dlg.format_secondary_text(
+                "Среди кук нет remixsid — токен VK вряд ли получится.\n"
+                "Всё равно подключить?")
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.YES:
+                self.notebook.set_current_page(PAGE_VK)
+                return False
+        self.joiner.session = session
+        return True
+
+    # ── Подключение ─────────────────────────────────────────────────────────
+
+    def _on_connect_clicked(self, *_args) -> None:
+        if self._connecting or self.client.is_running or self._stopping:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _connect(self) -> None:
+        profile = self._current_profile()
+        if profile is None:
+            _error_dialog(self, "Нет профиля", "Создайте профиль во вкладке «Профили».")
+            return
+        if not profile.peer or not profile.password or not profile.hash_list():
+            _error_dialog(self, "Профиль неполный",
+                          "Нужны адрес сервера, пароль и хотя бы один хеш VK-звонка.")
+            self.notebook.set_current_page(PAGE_PROFILES)
+            return
+        if not paths.CLIENT_BIN.exists():
+            _error_dialog(self, "Клиент не найден",
+                          f"Не найден бинарник {paths.CLIENT_BIN}.\n"
+                          "Соберите его или укажите переменную QWDTT_CLIENT.")
+            return
+        if profile.mode == "vpn" and not os.path.exists(WG_QUICK):
+            _error_dialog(self, "Нет wg-quick",
+                          "Для системного VPN нужен пакет wireguard-tools. "
+                          "Либо переключитесь на SOCKS5.")
+            return
+        if not self._ensure_vk_session():
+            return
+
+        self._profile = profile
+        self._connecting = True
+        self._stopping = False
+        self._user_disconnect = False
+        self._wg_up_started = False
+        self.btn_connect.set_sensitive(False)
+        self._set_state("Получение TURN-creds…")
+        self._append_log(f"[GUI] Подключение: {profile.name} ({profile.peer}), "
+                         f"режим {profile.mode}")
+        threading.Thread(target=self._prefetch_worker, args=(profile,),
+                         daemon=True).start()
+
+    def _prefetch_worker(self, profile: Profile) -> None:
+        hashes = profile.hash_list()
+        try:
+            self.joiner.session = self.vk_tab.get_session() or self.joiner.session
+            creds = fetch_all(self.joiner, hashes,
+                              lambda h: profile.device_id_for(h))
+        except VkAuthError as exc:
+            GLib.idle_add(self._connect_failed, f"VK: {exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            GLib.idle_add(self._connect_failed,
+                          f"{exc.__class__.__name__}: {exc}")
+            return
+
+        run_dir = paths.run_dir_for(profile.id)
+        creds_file = run_dir / "vk-creds.json"
+        try:
+            creds_file.write_text(VkJoiner.creds_file_payload(creds),
+                                  encoding="utf-8")
+            creds_file.chmod(0o600)
+        except OSError as exc:
+            GLib.idle_add(self._connect_failed, f"не записать creds: {exc}")
+            return
+
+        wg_conf = run_dir / "wg-turn.conf"
+        try:
+            if wg_conf.exists():
+                wg_conf.unlink()          # старый конфиг не должен обмануть wg-quick
+        except OSError:
+            pass
+
+        argv = self._build_argv(profile, hashes, creds_file)
+        GLib.idle_add(self._start_client, argv, run_dir, profile)
+
+    @staticmethod
+    def _build_argv(profile: Profile, hashes: list[str], creds_file: Path) -> list[str]:
+        argv = [
+            str(paths.CLIENT_BIN),
+            "-peer", profile.peer,
+            "-vk", ",".join(hashes),
+            "-password", profile.password,
+            "-listen", f"127.0.0.1:{profile.listen_port}",
+            "-n", str(profile.workers),
+            "-account-per-hash", str(profile.account_per_hash),
+            "-mode", profile.mode,
+            "-vk-auth", "account",
+            "-vk-creds-file", str(creds_file),
+            "-device-id", paths.machine_id(),
+            "-obfs", profile.obfs,
+            "-go-dns", profile.go_dns,
+            "-captcha-mode", "auto",
+        ]
+        if profile.turn_port:
+            argv += ["-port", profile.turn_port]
+        if profile.turn_transport:
+            argv += ["-turn-transport", profile.turn_transport]
+        if profile.mode == "socks":
+            argv += ["-socks", profile.socks_addr]
+        return argv
+
+    def _start_client(self, argv: list[str], run_dir: Path, profile: Profile) -> bool:
+        if self._shutting_down:
+            return False
+        self._wg_conf = run_dir / "wg-turn.conf"
+        self._append_log("[GUI] Запуск: " + " ".join(
+            a if len(a) < 60 else a[:57] + "…" for a in argv))
+        if not self.client.start(argv, run_dir):
+            self._connecting = False
+            self.btn_connect.set_sensitive(True)
+            self._set_state("Не удалось запустить клиент")
+            return False
+        self._connecting = False
+        self.btn_connect.set_label("Отключить")
+        self.btn_connect.set_sensitive(True)
+        if profile.mode == "vpn":
+            self._set_state("Клиент запущен — ждём WireGuard-конфиг…")
+        else:
+            self._set_state("Клиент запущен — ждём SOCKS5…")
+        self._update_creds_label()
+        return False
+
+    def _connect_failed(self, message: str) -> bool:
+        self._connecting = False
+        self.btn_connect.set_sensitive(True)
+        self.btn_connect.set_label("Подключить")
+        self._set_state("Ошибка подключения")
+        self._append_log(f"[GUI] {message}")
+        _error_dialog(self, "Не удалось подключиться", message)
+        return False
+
+    # ── События клиента ─────────────────────────────────────────────────────
+
+    def _on_config_saved(self, _client, path: str) -> bool:
+        self._append_log(f"[GUI] Конфиг WireGuard сохранён: {path}")
+        if self._profile is None or self._profile.mode != "vpn":
+            if self._profile is not None and self._profile.mode == "socks":
+                self._set_state(f"SOCKS5 активен: {self._profile.socks_addr}")
+                self.btn_copy_socks.show()
+                self.lbl_tunnel.set_text(f"SOCKS5 {self._profile.socks_addr}")
+            return False
+        if self._wg_up_started:
+            return False
+        self._wg_up_started = True
+        self._set_state("Поднимаем wg-quick — введите пароль root…")
+        conf = Path(path)
+        self._wg_conf = conf
+        peer = self._profile.peer if self._profile else ""
+        bypass_box: list[str] = []
+
+        def done(ok: bool, out: str) -> None:
+            if ok and bypass_box:
+                for note in check_bypass(bypass_box):
+                    GLib.idle_add(self._append_log, note)
+            GLib.idle_add(self._wg_up_finished, ok, out)
+
+        def work() -> None:
+            # Резолв peer и правка конфига — вне GTK-потока: DNS может ждать.
+            bypass, bnotes = bypass_ips(conf, peer)
+            bypass_box[:] = bypass
+            for note in bnotes + prepare_wg_conf(conf, bypass):
+                GLib.idle_add(self._append_log, note)
+            wg_up(conf, done)
+
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def _wg_up_finished(self, ok: bool, out: str) -> bool:
+        if out.strip():
+            for line in out.strip().splitlines()[-6:]:
+                self._append_log(f"[wg-quick] {line}")
+        if ok:
+            self._wg_we_up = True
+            self._set_state("Подключено (системный VPN)")
+            self.lbl_tunnel.set_text("wg-turn поднят")
+            self.btn_copy_socks.hide()
+            self._append_log("[GUI] Туннель поднят")
+        else:
+            self._set_state("Ошибка wg-quick")
+            _error_dialog(self, "wg-quick не смог поднять туннель", out)
+        return False
+
+    def _on_vk_auth_required(self, _client, h: str) -> bool:
+        if h in self._inflight_vk:
+            return False
+        self._inflight_vk.add(h)
+        self._append_log(f"[GUI] Клиент запросил свежие TURN-creds ({h[:8]}…)")
+        threading.Thread(target=self._refresh_creds_worker, args=(h,),
+                         daemon=True).start()
+        return False
+
+    def _refresh_creds_worker(self, h: str) -> None:
+        profile = self._profile
+        if profile is None:
+            self._inflight_vk.discard(h)
+            return
+        attempt = 0
+        while self.client.is_running and attempt < 4:
+            attempt += 1
+            try:
+                self.joiner.session = self.vk_tab.get_session() or self.joiner.session
+                creds = self.joiner.fetch(h, profile.device_id_for(h))
+                if not self.client.send(VkJoiner.encode_line(h, creds)):
+                    self._append_log("[GUI] клиент уже остановлен — creds не отправлены")
+                    break
+                ms = self.joiner.last_fetch_ms.get(h, 0)
+                self._append_log(f"[GUI] TURN-creds обновлены для {h[:8]}… за {ms} мс")
+                break
+            except VkAuthError as exc:
+                self._append_log(f"[GUI] VK: {exc} (попытка {attempt}/4)")
+                time.sleep(15)
+            except Exception as exc:  # noqa: BLE001
+                self._append_log(f"[GUI] ошибка обновления creds: {exc} "
+                                 f"(попытка {attempt}/4)")
+                time.sleep(15)
+        else:
+            if self.client.is_running:
+                self._append_log("[GUI] не удалось получить creds — отменяю ожидание")
+                self.client.send(f"TURN_CREDS|error:{h}")
+        self._inflight_vk.discard(h)
+        GLib.idle_add(self._update_creds_label)
+
+    def _on_captcha_request(self, _client, mode: str, redirect_uri: str,
+                            _session_token: str) -> bool:
+        timeout = 10 if mode == "auto" else 60
+        self._append_log(f"[КАПЧА] запрос {mode}, открываю страницу "
+                         f"(ждём {timeout} с)")
+        self.notebook.set_current_page(PAGE_VK)
+
+        def done(token: str | None) -> None:
+            if token:
+                self._append_log("[КАПЧА] решена ✓")
+                self.client.send(f"CAPTCHA_RESULT|{token}")
+            else:
+                self._append_log("[КАПЧА] таймаут — клиент попробует ещё раз")
+                self.client.send("CAPTCHA_RESULT|error:timeout")
+
+        self.vk_tab.solve_captcha(redirect_uri, timeout, done)
+        return False
+
+    def _on_anon_disabled(self, _client, msg: str) -> bool:
+        self._append_log(f"[GUI] VK отключил анонимные звонки: {msg}")
+        _error_dialog(self, "VK требует аккаунт",
+                      "Анонимные звонки отключены. Войдите в аккаунт VK во "
+                      "вкладке VK и повторите подключение.")
+        self.notebook.set_current_page(PAGE_VK)
+        self._disconnect()
+        return False
+
+    def _on_client_exited(self, _client, code: int) -> bool:
+        self._append_log(f"[GUI] Клиент завершился (код {code})")
+        if self._shutting_down:
+            return False
+        if not self._user_disconnect and not self._stopping:
+            self._set_state("Клиент остановлен"
+                            + ("" if code == 0 else f" (код {code})"))
+            if code != 0:
+                _error_dialog(self, "Клиент завершился",
+                              f"wdtt-client вернул код {code}. Подробности — во "
+                              "вкладке «Журнал».")
+        if self._wg_we_up and not self._stopping:
+            self._wg_we_up = False
+            conf = self._wg_conf or (paths.run_dir_for(self.store.active_id)
+                                     / "wg-turn.conf")
+            self._append_log(f"[GUI] причина снятия туннеля: клиент завершился "
+                             f"(код {code})")
+
+            def done(ok: bool, out: str) -> None:
+                GLib.idle_add(lambda: self._append_log(
+                    f"[GUI] туннель снят: {'ok' if ok else out.strip()[:200]}"))
+
+            wg_down(conf, done)
+        if not self._stopping:
+            self.btn_connect.set_label("Подключить")
+            self.btn_connect.set_sensitive(True)
+            self._connecting = False
+        return False
+
+    # ── Отключение / выход ──────────────────────────────────────────────────
+
+    def _disconnect(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self._user_disconnect = True
+        was_up = self._wg_we_up
+        self._wg_we_up = False
+        self.btn_connect.set_sensitive(False)
+        self._set_state("Останавливаю…")
+        self.vk_tab.cancel_captcha()
+        self._append_log("[GUI] причина снятия туннеля: отключение по "
+                         "пользователю")
+
+        def worker() -> None:
+            self.client.stop()
+            if was_up:
+                conf = self._wg_conf or (paths.run_dir_for(self.store.active_id)
+                                         / "wg-turn.conf")
+                event = threading.Event()
+                result: dict[str, object] = {}
+
+                def done(ok: bool, out: str) -> None:
+                    result["ok"] = ok
+                    result["out"] = out
+                    event.set()
+
+                wg_down(conf, done)
+                event.wait(120)
+                out = str(result.get("out") or "")
+                if out.strip():
+                    for line in out.strip().splitlines()[-4:]:
+                        GLib.idle_add(self._append_log, f"[wg-quick] {line}")
+            GLib.idle_add(self._finish_disconnect)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_disconnect(self) -> bool:
+        self._stopping = False
+        self.btn_connect.set_label("Подключить")
+        self.btn_connect.set_sensitive(True)
+        self._set_state("Отключено")
+        self.btn_copy_socks.hide()
+        self.lbl_tunnel.set_text("wg-turn не поднят"
+                                 if not interface_exists() else "wg-turn поднят")
+        return False
+
+    def _on_copy_socks(self, *_args) -> None:
+        addr = (self._profile.socks_addr if self._profile else "127.0.0.1:1080")
+        clipboard = Gdk.Display.get_default().get_clipboard()  # type: ignore[union-attr]
+        try:
+            clipboard.set_text(addr, -1)
+            self._append_log(f"[GUI] {addr} скопирован в буфер обмена")
+        except Exception:  # noqa: BLE001
+            _info_dialog(self, "SOCKS5", addr)
+
+    # ── Выход ───────────────────────────────────────────────────────────────
+
+    def _on_delete_event(self, *_args) -> bool:
+        self.begin_shutdown()
+        return True   # разрушаем сами, когда всё остановлено
+
+    def begin_shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self.btn_connect.set_sensitive(False)
+        self._set_state("Выход…")
+        was_up = self._wg_we_up
+        self._wg_we_up = False
+        if was_up:
+            self._append_log("[GUI] причина снятия туннеля: выход из приложения")
+
+        def worker() -> None:
+            self.client.stop()
+            if was_up:
+                conf = self._wg_conf or (paths.run_dir_for(self.store.active_id)
+                                         / "wg-turn.conf")
+                event = threading.Event()
+                wg_down(conf, lambda *_: event.set())
+                event.wait(120)
+            GLib.idle_add(self._really_quit)
+
+        if self.client.is_running or was_up:
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            GLib.idle_add(self._really_quit)
+
+    def _really_quit(self) -> bool:
+        self.destroy()
+        return False
+
+
+# ── Приложение ───────────────────────────────────────────────────────────────
+
+class QWDTTApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="ru.qwdtt.gui",
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.window: MainWindow | None = None
+
+    def do_activate(self) -> None:
+        if self.window is None:
+            self.window = MainWindow(self)
+        self.window.present()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _enable_crash_log()
+    paths.ensure_dirs()
+    app = QWDTTApp()
+
+    def on_sigint() -> bool:
+        if app.window is not None:
+            app.window.begin_shutdown()
+        else:
+            app.quit()
+        return GLib.SOURCE_REMOVE
+
+    try:
+        try:
+            from gi.repository import GLibUnix
+            add_signal = GLibUnix.signal_add
+        except ImportError:
+            add_signal = GLib.unix_signal_add  # старый PyGObject
+        add_signal(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_sigint)
+        add_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_sigint)
+    except (AttributeError, ValueError):
+        pass
+
+    return app.run(argv or sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
