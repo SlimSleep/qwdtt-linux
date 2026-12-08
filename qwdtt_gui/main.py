@@ -22,6 +22,7 @@ from . import paths  # noqa: E402
 from .client import ClientSupervisor  # noqa: E402
 from .profiles import (LINK_HELP, Profile, ProfileStore, build_link,  # noqa: E402
                        derived_profile, parse_any_link, parse_links)
+from .theme import apply_theme  # noqa: E402
 from .vkapi import VkAuthError, VkJoiner, VkSession, fetch_all  # noqa: E402
 from .vpn import (WG_QUICK, bypass_ips, check_bypass, interface_exists,  # noqa: E402
                   prepare_wg_conf, wg_down, wg_up)
@@ -33,10 +34,10 @@ PAGE_PROFILES = 2
 PAGE_LOG = 3
 
 LOG_TAG_COLORS = {
-    "err": "#c0392b",
-    "warn": "#d35400",
-    "gui": "#2c3e50",
-    "vk": "#27ae60",
+    "err": "#ff7b8a",
+    "warn": "#ffb454",
+    "gui": "#9c9cb4",
+    "vk": "#6ee7a8",
 }
 
 # Постоянный журнал на диске: in-memory буфер теряется при выходе,
@@ -166,6 +167,59 @@ def _log_view() -> tuple[Gtk.TextView, Gtk.TextBuffer, Gtk.ScrolledWindow]:
     return view, buf, scrolled
 
 
+def _tab_label(text: str, *icons: str) -> Gtk.Widget:
+    """Подпись вкладки: первый найденный в теме значок + текст."""
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    try:
+        theme = Gtk.IconTheme.get_default()
+        for icon in icons:
+            if theme.has_icon(icon):
+                box.pack_start(
+                    Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU),
+                    False, False, 0)
+                break
+    except Exception:  # noqa: BLE001 — нет иконки, и ладно
+        pass
+    box.pack_start(Gtk.Label(label=text), False, False, 0)
+    box.show_all()
+    return box
+
+
+def _dim(widget: Gtk.Widget) -> Gtk.Widget:
+    """Приглушить подпись: вторичная информация не спорит со значениями."""
+    widget.get_style_context().add_class("dim-label")
+    return widget
+
+
+# Состояние подключения → короткая плашка в заголовке и цвет подписи.
+_STATE_COLORS = {
+    "off": "#9c9cb4",
+    "busy": "#ffb454",
+    "on": "#3ddc97",
+    "err": "#ff6b81",
+}
+
+
+def _state_kind(text: str) -> str:
+    """К какой категории относится строка состояния (см. _set_state)."""
+    low = text.lower()
+    if any(k in low for k in ("ошибк", "не удалось")):
+        return "err"
+    if any(k in low for k in ("отключено", "не подключено", "остановлен")):
+        return "off"
+    if any(k in low for k in ("подключено", "активен")):
+        return "on"
+    return "busy"
+
+
+def _pill_text(kind: str, text: str) -> str:
+    """Короткий текст плашки: в заголовке нет места для длинных строк."""
+    if kind == "busy" and any(k in text.lower() for k in ("останавл", "выход")):
+        return "Останавливаю…"
+    return {"off": "Отключено", "busy": "Подключение…",
+            "on": "Подключено", "err": "Ошибка"}.get(kind, text)
+
+
 def _error_dialog(parent: Gtk.Window, title: str, text: str) -> None:
     dlg = Gtk.MessageDialog(
         transient_for=parent,
@@ -196,6 +250,7 @@ def _info_dialog(parent: Gtk.Window, title: str, text: str) -> None:
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
+        apply_theme()               # тема экрана — до создания любых виджетов
         super().__init__(application=app, title="qWDTT — VPN через VK TURN")
         self.set_default_size(1000, 700)
         self.set_icon_name("network-vpn-symbolic")
@@ -244,6 +299,17 @@ class MainWindow(Gtk.ApplicationWindow):
         header.set_show_close_button(True)
         header.set_title("qWDTT")
         header.set_subtitle("VPN через TURN-звонки VK")
+        # Состояние подключения видно с любой вкладки. Фон рисует контейнер
+        # (у GtkLabel в GTK3 background не отрисовывается), текст — метка.
+        self.pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                                spacing=0)
+        self.pill_box.get_style_context().add_class("state-pill")
+        self.pill_box.set_tooltip_text("Состояние подключения")
+        self.pill_state = Gtk.Label(label="Отключено")
+        self.pill_state.set_margin_start(2)
+        self.pill_state.set_margin_end(2)
+        self.pill_box.pack_start(self.pill_state, False, False, 0)
+        header.pack_end(self.pill_box)
         self.set_titlebar(header)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -253,18 +319,27 @@ class MainWindow(Gtk.ApplicationWindow):
         self.notebook.set_scrollable(True)
         outer.pack_start(self.notebook, True, True, 0)
 
-        self.notebook.append_page(self._build_connect_page(),
-                                  Gtk.Label(label="Подключение"))
+        self.notebook.append_page(
+            self._build_connect_page(),
+            _tab_label("Подключение", "network-transmit-receive-symbolic",
+                       "network-wireless-symbolic"))
         self.vk_tab = VkTab()
-        self.notebook.append_page(self.vk_tab, Gtk.Label(label="VK"))
-        self.notebook.append_page(self._build_profiles_page(),
-                                  Gtk.Label(label="Профили"))
-        self.notebook.append_page(self._build_log_page(),
-                                  Gtk.Label(label="Журнал"))
+        self.notebook.append_page(
+            self.vk_tab,
+            _tab_label("VK", "avatar-default-symbolic", "im-user-symbolic"))
+        self.notebook.append_page(
+            self._build_profiles_page(),
+            _tab_label("Профили", "view-list-symbolic",
+                       "view-sort-ascending-symbolic"))
+        self.notebook.append_page(
+            self._build_log_page(),
+            _tab_label("Журнал", "view-pim-notes-symbolic",
+                       "view-conversation-symbolic", "text-x-generic-symbolic"))
 
         # Нижняя строка состояния
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         bar.set_border_width(6)
+        bar.get_style_context().add_class("status-bar")
         self.status_state = Gtk.Label(label="Отключено", xalign=0)
         self.status_state.set_hexpand(True)
         self.status_stats = Gtk.Label(label="")
@@ -284,18 +359,19 @@ class MainWindow(Gtk.ApplicationWindow):
         page.pack_start(grid, False, False, 0)
 
         # Профиль
-        grid.attach(Gtk.Label(label="Профиль:", xalign=0), 0, 0, 1, 1)
+        grid.attach(_dim(Gtk.Label(label="Профиль:", xalign=0)), 0, 0, 1, 1)
         self.combo_profile = Gtk.ComboBoxText()
         self.combo_profile.set_hexpand(True)
         self.combo_profile.connect("changed", self._on_profile_combo_changed)
         grid.attach(self.combo_profile, 1, 0, 1, 1)
         btn_profiles = Gtk.Button(label="Профили…")
+        btn_profiles.set_tooltip_text("Открыть список ключей")
         btn_profiles.connect("clicked",
                              lambda *_: self.notebook.set_current_page(PAGE_PROFILES))
         grid.attach(btn_profiles, 2, 0, 1, 1)
 
         # Режим
-        grid.attach(Gtk.Label(label="Режим:", xalign=0), 0, 1, 1, 1)
+        grid.attach(_dim(Gtk.Label(label="Режим:", xalign=0)), 0, 1, 1, 1)
         mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         self.radio_vpn = Gtk.RadioButton.new_with_label_from_widget(
             None, "Системный VPN (wg-quick, нужен пароль root)")
@@ -327,19 +403,19 @@ class MainWindow(Gtk.ApplicationWindow):
         info.set_row_spacing(6)
         page.pack_start(info, False, False, 0)
 
-        info.attach(Gtk.Label(label="Состояние:", xalign=0), 0, 0, 1, 1)
+        info.attach(_dim(Gtk.Label(label="Состояние:", xalign=0)), 0, 0, 1, 1)
         self.lbl_conn_state = Gtk.Label(label="не подключено", xalign=0)
         info.attach(self.lbl_conn_state, 1, 0, 2, 1)
 
-        info.attach(Gtk.Label(label="Активных:", xalign=0), 0, 1, 1, 1)
+        info.attach(_dim(Gtk.Label(label="Активных:", xalign=0)), 0, 1, 1, 1)
         self.lbl_active = Gtk.Label(label="0", xalign=0)
         info.attach(self.lbl_active, 1, 1, 2, 1)
 
-        info.attach(Gtk.Label(label="Трафик:", xalign=0), 0, 2, 1, 1)
+        info.attach(_dim(Gtk.Label(label="Трафик:", xalign=0)), 0, 2, 1, 1)
         self.lbl_traffic = Gtk.Label(label="↓0.00 МБ / ↑0.00 МБ", xalign=0)
         info.attach(self.lbl_traffic, 1, 2, 2, 1)
 
-        info.attach(Gtk.Label(label="Туннель:", xalign=0), 0, 3, 1, 1)
+        info.attach(_dim(Gtk.Label(label="Туннель:", xalign=0)), 0, 3, 1, 1)
         tunnel_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.lbl_tunnel = Gtk.Label(label="—", xalign=0)
         tunnel_box.pack_start(self.lbl_tunnel, True, True, 0)
@@ -349,14 +425,15 @@ class MainWindow(Gtk.ApplicationWindow):
         tunnel_box.pack_start(self.btn_copy_socks, False, False, 0)
         info.attach(tunnel_box, 1, 3, 2, 1)
 
-        info.attach(Gtk.Label(label="TURN-creds:", xalign=0), 0, 4, 1, 1)
+        info.attach(_dim(Gtk.Label(label="TURN-creds:", xalign=0)), 0, 4, 1, 1)
         self.lbl_creds = Gtk.Label(label="—", xalign=0)
         info.attach(self.lbl_creds, 1, 4, 2, 1)
 
-        info.attach(Gtk.Label(label="Скорость:", xalign=0), 0, 5, 1, 1)
-        speed_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        info.attach(_dim(Gtk.Label(label="Скорость:", xalign=0)), 0, 5, 1, 1)
+        speed_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.lbl_speed = Gtk.Label(label="—", xalign=0)
-        speed_box.pack_start(self.lbl_speed, True, True, 0)
+        # Значение слева (как в остальных строках), кнопка сразу за ним.
+        speed_box.pack_start(self.lbl_speed, False, False, 0)
         self.btn_speed = Gtk.Button(label="Проверить")
         self.btn_speed.set_tooltip_text(
             "Замер пинга, скачивания и отдачи через текущий туннель.\n"
@@ -365,11 +442,13 @@ class MainWindow(Gtk.ApplicationWindow):
         speed_box.pack_start(self.btn_speed, False, False, 0)
         info.attach(speed_box, 1, 5, 2, 1)
 
-        # Превью журнала
-        page.pack_start(Gtk.Label(label="Последние события:", xalign=0), False, False, 0)
+        # Превью журнала — в карточке, чтобы не сливалось со страницей
         self.view_preview, self.buf_preview, scr_preview = _log_view()
         scr_preview.set_size_request(-1, 190)
-        page.pack_start(scr_preview, True, True, 0)
+        scr_preview.set_shadow_type(Gtk.ShadowType.NONE)
+        preview_frame = Gtk.Frame(label="Последние события")
+        preview_frame.add(scr_preview)
+        page.pack_start(preview_frame, True, True, 0)
 
         return page
 
@@ -383,17 +462,25 @@ class MainWindow(Gtk.ApplicationWindow):
         # Поиск: нужен при десятках ключей — фильтрует по имени и серверу.
         self.entry_search = Gtk.Entry()
         self.entry_search.set_placeholder_text("Поиск ключей…")
+        self.entry_search.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         self.entry_search.connect("changed", self._on_search_changed)
         left.pack_start(self.entry_search, False, False, 0)
 
         self.lbl_count = Gtk.Label(xalign=0)
         self.lbl_count.set_markup("<small>0 ключей</small>")
+        self.lbl_count.get_style_context().add_class("dim-label")
         left.pack_start(self.lbl_count, False, False, 0)
 
+        # «Новый» и «Удалить» — одна связанная группа, как в GNOME.
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, handler in (("Новый", self._on_profile_new),
-                               ("Удалить", self._on_profile_delete)):
+        btn_box.get_style_context().add_class("linked")
+        for label, handler, css in (
+                ("Новый", self._on_profile_new, None),
+                ("Удалить", self._on_profile_delete, "destructive-action")):
             b = Gtk.Button(label=label)
+            if css:
+                b.get_style_context().add_class(css)
             b.connect("clicked", handler)
             btn_box.pack_start(b, True, True, 0)
         left.pack_start(btn_box, False, False, 0)
@@ -453,7 +540,7 @@ class MainWindow(Gtk.ApplicationWindow):
         form_box.pack_start(grid, False, False, 0)
 
         def row(r: int, title: str, widget: Gtk.Widget) -> None:
-            grid.attach(Gtk.Label(label=title, xalign=0), 0, r, 1, 1)
+            grid.attach(_dim(Gtk.Label(label=title, xalign=0)), 0, r, 1, 1)
             grid.attach(widget, 1, r, 1, 1)
 
         self.entry_name = Gtk.Entry()
@@ -477,6 +564,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.view_hashes = Gtk.TextView()
         self.view_hashes.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.view_hashes.set_monospace(True)
+        self.view_hashes.get_style_context().add_class("text-field")
+        self.view_hashes.set_tooltip_text(
+            "Ссылки на звонки VK или голые хеши — через запятую или с новой строки")
         hash_scr = Gtk.ScrolledWindow()
         hash_scr.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         hash_scr.set_size_request(-1, 68)
@@ -489,42 +579,42 @@ class MainWindow(Gtk.ApplicationWindow):
         row(4, "Дополнительно:", advanced)
 
         self.spin_workers = Gtk.SpinButton.new_with_range(1, 64, 1)
-        advanced.attach(Gtk.Label(label="Потоков:", xalign=0), 0, 0, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="Потоков:", xalign=0)), 0, 0, 1, 1)
         advanced.attach(self.spin_workers, 1, 0, 1, 1)
 
         self.spin_per_hash = Gtk.SpinButton.new_with_range(1, 10, 1)
-        advanced.attach(Gtk.Label(label="На ссылку:", xalign=0), 2, 0, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="На ссылку:", xalign=0)), 2, 0, 1, 1)
         advanced.attach(self.spin_per_hash, 3, 0, 1, 1)
 
         self.spin_port = Gtk.SpinButton.new_with_range(1, 65535, 1)
-        advanced.attach(Gtk.Label(label="Лок. порт:", xalign=0), 0, 1, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="Лок. порт:", xalign=0)), 0, 1, 1, 1)
         advanced.attach(self.spin_port, 1, 1, 1, 1)
 
         self.entry_socks = Gtk.Entry()
         self.entry_socks.set_placeholder_text("127.0.0.1:1080")
-        advanced.attach(Gtk.Label(label="SOCKS5:", xalign=0), 2, 1, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="SOCKS5:", xalign=0)), 2, 1, 1, 1)
         advanced.attach(self.entry_socks, 3, 1, 1, 1)
 
         self.combo_obfs = Gtk.ComboBoxText()
         for v, t in (("audio", "audio"), ("video", "video")):
             self.combo_obfs.append(v, t)
-        advanced.attach(Gtk.Label(label="Маскировка:", xalign=0), 0, 2, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="Маскировка:", xalign=0)), 0, 2, 1, 1)
         advanced.attach(self.combo_obfs, 1, 2, 1, 1)
 
         self.entry_dns = Gtk.Entry()
         self.entry_dns.set_placeholder_text("yandex")
-        advanced.attach(Gtk.Label(label="DNS VK:", xalign=0), 2, 2, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="DNS VK:", xalign=0)), 2, 2, 1, 1)
         advanced.attach(self.entry_dns, 3, 2, 1, 1)
 
         self.entry_turn_port = Gtk.Entry()
         self.entry_turn_port.set_placeholder_text("пусто = из creds VK")
-        advanced.attach(Gtk.Label(label="Порт TURN:", xalign=0), 0, 3, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="Порт TURN:", xalign=0)), 0, 3, 1, 1)
         advanced.attach(self.entry_turn_port, 1, 3, 1, 1)
 
         self.combo_turn_tp = Gtk.ComboBoxText()
         for v, t in (("", "авто (udp)"), ("udp", "udp"), ("tcp", "tcp")):
             self.combo_turn_tp.append(v, t)
-        advanced.attach(Gtk.Label(label="Транспорт:", xalign=0), 2, 3, 1, 1)
+        advanced.attach(_dim(Gtk.Label(label="Транспорт:", xalign=0)), 2, 3, 1, 1)
         advanced.attach(self.combo_turn_tp, 3, 3, 1, 1)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -549,6 +639,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_clear = Gtk.Button(label="Очистить")
+        btn_clear.get_style_context().add_class("flat")
         btn_clear.connect("clicked", lambda *_: self._clear_log())
         self.chk_autoscroll = Gtk.CheckButton(label="Автопрокрутка")
         self.chk_autoscroll.set_active(True)
@@ -639,7 +730,26 @@ class MainWindow(Gtk.ApplicationWindow):
     def _set_state(self, text: str) -> None:
         self.lbl_state.set_text(text)
         self.status_state.set_text(text)
-        self.lbl_conn_state.set_text(text)
+        kind = _state_kind(text)
+        # Цвет и плашка в заголовке: состояние читается с любой вкладки.
+        self.lbl_conn_state.set_markup(
+            f'<span foreground="{_STATE_COLORS[kind]}">'
+            f"{GLib.markup_escape_text(text)}</span>")
+        ctx = self.pill_box.get_style_context()
+        for cls in ("state-on", "state-busy", "state-err"):
+            ctx.remove_class(cls)
+        if kind != "off":
+            ctx.add_class(f"state-{kind}")
+        self.pill_state.set_text(_pill_text(kind, text))
+
+    def _set_connect_mode(self, connected: bool) -> None:
+        """Кнопка главного действия: «Подключить» — акцентная,
+        «Отключить» — красная (действие останавливает туннель)."""
+        ctx = self.btn_connect.get_style_context()
+        ctx.remove_class("suggested-action")
+        ctx.remove_class("destructive-action")
+        ctx.add_class("destructive-action" if connected else "suggested-action")
+        self.btn_connect.set_label("Отключить" if connected else "Подключить")
 
     def _on_stats(self, _client, data: dict) -> None:
         self.lbl_active.set_text(str(data["active"]))
@@ -712,7 +822,10 @@ class MainWindow(Gtk.ApplicationWindow):
     def _filter_row(self, row) -> bool:
         """Предикат фильтра GtkListBox. Только читает — трогать список
         из него нельзя (правило против SIGSEGV)."""
-        profile = self.store.get(getattr(row, "profile_id", None))
+        pid = getattr(row, "profile_id", None)
+        if pid is None:
+            return True            # заглушка «ключей нет» — показываем всегда
+        profile = self.store.get(pid)
         return bool(profile) and self._matches_search(profile)
 
     def _apply_search_filter(self) -> None:
@@ -768,6 +881,21 @@ class MainWindow(Gtk.ApplicationWindow):
                 box.pack_start(sub, False, False, 0)
                 row.add(box)
                 self.listbox.add(row)
+            if not self.store.profiles:
+                # Пустое состояние: без подсказки список выглядел бы
+                # как поломка, а не как «ещё ничего не добавлено».
+                empty = Gtk.ListBoxRow()
+                empty.profile_id = None  # type: ignore[attr-defined]
+                empty.set_selectable(False)
+                empty.set_activatable(False)
+                hint = Gtk.Label(label="Пока нет ключей —\n"
+                                       "вставите ссылку в поле справа")
+                hint.set_justify(Gtk.Justification.CENTER)
+                hint.set_margin_top(24)
+                hint.set_margin_bottom(24)
+                hint.get_style_context().add_class("dim-label")
+                empty.add(hint)
+                self.listbox.add(empty)
             self.listbox.show_all()
             # show_all() показал бы и те строки, что убраны поиском.
             self._apply_search_filter()
@@ -1278,7 +1406,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._set_state("Не удалось запустить клиент")
             return False
         self._connecting = False
-        self.btn_connect.set_label("Отключить")
+        self._set_connect_mode(True)
         self.btn_connect.set_sensitive(True)
         self._touch_profile(profile)
         if profile.mode == "vpn":
@@ -1300,7 +1428,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _connect_failed(self, message: str) -> bool:
         self._connecting = False
         self.btn_connect.set_sensitive(True)
-        self.btn_connect.set_label("Подключить")
+        self._set_connect_mode(False)
         self._set_state("Ошибка подключения")
         self._append_log(f"[GUI] {message}")
         _error_dialog(self, "Не удалось подключиться", message)
@@ -1453,7 +1581,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
             wg_down(conf, done)
         if not self._stopping:
-            self.btn_connect.set_label("Подключить")
+            self._set_connect_mode(False)
             self.btn_connect.set_sensitive(True)
             self._connecting = False
         return False
@@ -1498,7 +1626,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _finish_disconnect(self) -> bool:
         self._stopping = False
-        self.btn_connect.set_label("Подключить")
+        self._set_connect_mode(False)
         self.btn_connect.set_sensitive(True)
         self._set_state("Отключено")
         self.btn_copy_socks.hide()

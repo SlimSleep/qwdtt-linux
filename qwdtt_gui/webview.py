@@ -177,15 +177,21 @@ class VkTab(Gtk.Box):
 
         # ── панель навигации ────────────────────────────────────────────────
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        nav.get_style_context().add_class("linked")
         self.btn_back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
         self.btn_fwd = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
         self.btn_reload = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
+        self.btn_home = Gtk.Button.new_from_icon_name("go-home-symbolic", Gtk.IconSize.BUTTON)
+        for w in (self.btn_back, self.btn_fwd, self.btn_reload, self.btn_home):
+            w.set_relief(Gtk.ReliefStyle.NONE)
+            nav.pack_start(w, False, False, 0)
+        self.btn_home.connect("clicked", lambda *_: self.webview.load_uri(START_URL))
         self.entry_url = Gtk.Entry()
         self.entry_url.set_hexpand(True)
         self.entry_url.set_placeholder_text("https://vk.com/")
         self.entry_url.connect("activate", self._on_url_activate)
-        for w in (self.btn_back, self.btn_fwd, self.btn_reload):
-            toolbar.pack_start(w, False, False, 0)
+        toolbar.pack_start(nav, False, False, 0)
         toolbar.pack_start(self.entry_url, True, True, 0)
         self.pack_start(toolbar, False, False, 0)
 
