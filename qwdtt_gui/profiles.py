@@ -75,6 +75,9 @@ class Profile:
     turn_transport: str = ""               # пусто = udp
     diag_key: str = ""
     device_ids: dict = field(default_factory=dict)
+    # Когда профиль последний раз реально использовался для подключения.
+    # Нужно, чтобы в списке удалить забытые ключи одним нажатием.
+    last_used: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -234,7 +237,7 @@ def parse_link(text: str) -> Profile | None:
             return None
         workers = one("workers", "9")
         port = one("port", "9000")
-        return Profile(
+        p = Profile(
             name=one("name", "Импортированный"),
             peer=peer,
             password=one("pass") or one("password"),
@@ -243,44 +246,114 @@ def parse_link(text: str) -> Profile | None:
             listen_port=int(port) if port.isdigit() else 9000,
             diag_key=one("dk"),
         )
+        # Что ссылка дала явно — это нельзя затирать наследованием от base.
+        given: set[str] = {"peer"}
+        if one("pass") or one("password"):
+            given.add("password")
+        if one("hashes") or one("vkHashes"):
+            given.add("hashes")
+        if one("name"):
+            given.add("name")
+        if port.isdigit():
+            given.add("listen_port")
+        if workers.isdigit():
+            given.add("workers")
+        if one("dk"):
+            given.add("diag_key")
+        p._from_link = given  # type: ignore[attr-defined]
+        return p
     except (ValueError, TypeError):
         return None
 
 
-# ── Короткая ссылка wdtt:// (из Telegram-бота) ───────────────────────────────
+# ── Ссылки wdtt:// (из Telegram-бота) ────────────────────────────────────────
 #
-# Формат в бинарнике сервера (main.botLoop): wdtt://%s:%s:%s:%s:%s:%s
-# Порядок портов подтверждён подсказкой бота «(DTLS,WG,TUN): 56000,56001,9000»:
-#   [0] хост, [1] DTLS-порт, [2] WG-порт, [3] TUN-порт, [4] пароль, [5] хеш.
+# Есть две формы:
+#   1) Новая, с query-строкой (v=1): wdtt://connect?v=1&host=…&dtls=56000
+#      &wg=56001&local=9000&password=…&hashes=h1%2Ch2&name=%40ник
+#   2) Старая, позиционная: wdtt://host:56000:56001:9000:пароль:хеш
+#      (порядок портов из подсказки бота «(DTLS,WG,TUN): 56000,56001,9000»)
+#
 # Клиенту нужны только хост + DTLS-порт (флаг -peer «адрес:порт VPS»),
-# пароль и хеш. Порты WG/TUN серверные, в профиль не переносим.
+# пароль и хеши. WG/TUN — серверные; `local` — локальный listen-порт GUI.
 
 _WDTT_PREFIX = "wdtt://"
 
 
-def parse_wdtt_link(text: str) -> Profile | None:
-    """Разбор короткой ссылки wdtt://host:dtls:wg:tun:password:hash."""
-    s = (text or "").strip()
-    if not s.lower().startswith(_WDTT_PREFIX):
+def _port_ok(raw: str) -> int | None:
+    raw = (raw or "").strip()
+    if not raw.isdigit():
         return None
+    port = int(raw)
+    return port if 0 < port < 65536 else None
+
+
+def _parse_wdtt_connect(s: str) -> Profile | None:
+    """wdtt://connect?v=1&host=…&dtls=…&password=…&hashes=…&name=…"""
+    parsed = urlparse(s)
+    if parsed.netloc.lower() != "connect":
+        return None
+    q = parse_qs(parsed.query, keep_blank_values=True)
+
+    def one(key: str) -> str:
+        vals = q.get(key)
+        return (vals[0] if vals else "").strip()
+
+    host = one("host")
+    dtls = _port_ok(one("dtls"))
+    password = one("password")
+    hashes = ",".join(parse_hashes(one("hashes")))
+    if not host or dtls is None or not password or not hashes:
+        return None
+    listen = _port_ok(one("local"))
+    p = Profile(
+        name=one("name") or f"Ключ {host}",
+        peer=f"{host}:{dtls}",
+        password=password,
+        hashes=hashes,
+    )
+    if listen is not None:
+        p.listen_port = listen
+    # Что именно дала ссылка — чтобы не затереть это наследованием от base.
+    p._from_link = {"peer", "password", "hashes", "name"}  # type: ignore[attr-defined]
+    if listen is not None:
+        p._from_link.add("listen_port")  # type: ignore[attr-defined]
+    return p
+
+
+def _parse_wdtt_colon(s: str) -> Profile | None:
+    """wdtt://host:dtls:wg:tun:password:hash (старая позиционная форма)."""
     parts = s[len(_WDTT_PREFIX):].lstrip("/").split(":")
     if len(parts) != 6:
         return None
     host, dtls, _wg, _tun, password, h = (p.strip() for p in parts)
-    if not host or not dtls.isdigit() or not password:
+    if not host or not password:
+        return None
+    port = _port_ok(dtls)
+    if port is None:
         return None
     h = strip_vk_hash(h)
     if len(h) < 8:
         return None
-    port = int(dtls)
-    if not 0 < port < 65536:
-        return None
-    return Profile(
+    p = Profile(
         name=f"Ключ {host}",
         peer=f"{host}:{port}",
         password=password,
         hashes=h,
     )
+    p._from_link = {"peer", "password", "hashes", "name"}  # type: ignore[attr-defined]
+    return p
+
+
+def parse_wdtt_link(text: str) -> Profile | None:
+    """Разбор любой ссылки wdtt:// (query-форма v=1 или позиционная)."""
+    s = (text or "").strip()
+    if not s.lower().startswith(_WDTT_PREFIX):
+        return None
+    rest = s[len(_WDTT_PREFIX):]
+    if rest[:8].lower().startswith("connect"):
+        return _parse_wdtt_connect(s)
+    return _parse_wdtt_colon(s)
 
 
 # ── «Вставь одну ссылку — остальное подставится само» ────────────────────────
@@ -302,13 +375,19 @@ LINK_HELP = (
     "Не удалось разобрать ссылку. Поддерживаются:\n"
     "  • ссылка на звонок VK — https://vk.com/call/join/<хеш>\n"
     "  • просто хеш звонка\n"
-    "  • короткий ключ из бота — wdtt://host:56000:56001:9000:пароль:хеш\n"
-    "  • полный ключ — qwdtt://config?peer=…&pass=…&hashes=…"
+    "  • ключ из бота — wdtt://connect?v=1&host=…&dtls=…&password=…&hashes=…\n"
+    "  • короткий ключ — wdtt://host:56000:56001:9000:пароль:хеш\n"
+    "  • полный ключ — qwdtt://config?peer=…&pass=…&hashes=…\n"
+    "Несколько ссылок можно вставить сразу — через пробел или с новой строки."
 )
 
 
 def extract_vk_hash(text: str) -> str:
-    """Хеш звонка из ссылки VK или из «голого» хеша. Пусто = не разобрано."""
+    """Хеш звонка из ссылки VK или из «голого» хеша. Пусто = не разобрано.
+
+    Понимает и несколько хешей через запятую/пробел — тогда вернёт их
+    все через запятую (разбор по-прежнему делает `parse_hashes`).
+    """
     s = (text or "").strip()
     if not s:
         return ""
@@ -323,7 +402,56 @@ def extract_vk_hash(text: str) -> str:
             return m.group(1)
     if _BARE_HASH_RE.match(s):
         return s
+    # Несколько голых хешей: «hash1, hash2, hash3»
+    chunks = [c for c in re.split(r"[,\s]+", s) if c]
+    if len(chunks) > 1 and all(_BARE_HASH_RE.match(c) for c in chunks):
+        return ",".join(chunks)
     return ""
+
+
+# Ссылки в одном вставке отделены пробелом/переносом либо запятой —
+# но запятая внутри ссылки (список хешей `hashes=a,b,c`) ссылку не рвёт.
+_LINK_SEP = re.compile(r"\s+|,(?=(?:q?wdtt|https?)://)", re.I)
+
+
+def split_links(text: str) -> list[str]:
+    """Разбить вставленный текст на отдельные ссылки.
+
+    Несколько ключей из бота обычно идут с новой строки или через пробел.
+    Запятые внутри токена (список хешей) не разрываем.
+    """
+    out: list[str] = []
+    for tok in _LINK_SEP.split((text or "").strip()):
+        tok = tok.strip().strip(",")
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def parse_links(text: str, base: Profile | None = None
+                ) -> tuple[list[Profile], list[str]]:
+    """Разобрать одну или несколько ссылок. Возвращает (профили, ошибки).
+
+    Плохо разобранные ссылки не блокируют остальные: они просто попадают
+    в список ошибок, а валидные профили возвращаются.
+    """
+    tokens = split_links(text)
+    if not tokens:
+        return [], ["Пустая ссылка."]
+    profiles: list[Profile] = []
+    errors: list[str] = []
+    seen_peers: set[tuple[str, str]] = set()
+    for tok in tokens:
+        p, err = parse_any_link(tok, base)
+        if p is None:
+            errors.append(err.splitlines()[0] if err else "ссылка не разобрана")
+            continue
+        key = (p.peer, p.password)
+        if key in seen_peers:
+            continue            # одинаковый ключ дважды в одном вставке
+        seen_peers.add(key)
+        profiles.append(p)
+    return profiles, errors
 
 
 def derived_profile(base: Profile | None, name: str) -> Profile:
@@ -356,16 +484,18 @@ def parse_any_link(text: str, base: Profile | None = None
         return None, ("Ссылка qwdtt://config похожа на правильную, но в ней "
                       "нет параметра peer=… — нужна полная ссылка.")
     if link is not None:
+        given = getattr(link, "_from_link", set())
         if not link.password and base is not None:
             link.password = base.password
         if not link.peer and base is not None:
             link.peer = base.peer
-        # wdtt:// несёт только сервер/пароль/хеш: режим, воркеры, DNS, TURN
-        # берём у текущего ключа, чтобы «вставил ссылку — подключил».
-        if wdtt is not None and base is not None:
+        # wdtt:// несёт сервер/пароль/хеши/имя/лок.порт: остальное (режим,
+        # воркеры, DNS, TURN) берём у текущего ключа — «вставил и подключил».
+        if base is not None:
             for f in _INHERIT_FIELDS:
-                if f not in ("peer", "password"):
-                    setattr(link, f, getattr(base, f))
+                if f in given:
+                    continue
+                setattr(link, f, getattr(base, f))
         return link, ""
 
     h = extract_vk_hash(s)

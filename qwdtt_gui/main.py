@@ -19,8 +19,8 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import paths  # noqa: E402
 from .client import ClientSupervisor  # noqa: E402
-from .profiles import (Profile, ProfileStore, build_link,  # noqa: E402
-                       derived_profile, parse_any_link)
+from .profiles import (LINK_HELP, Profile, ProfileStore, build_link,  # noqa: E402
+                       derived_profile, parse_any_link, parse_links)
 from .vkapi import VkAuthError, VkJoiner, VkSession, fetch_all  # noqa: E402
 from .vpn import (WG_QUICK, bypass_ips, check_bypass, interface_exists,  # noqa: E402
                   prepare_wg_conf, wg_down, wg_up)
@@ -154,6 +154,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._log_lines: deque[str] = deque(maxlen=500)
         self._form_loading = False
         self._shutting_down = False
+        self._speed_running = False
 
         self._build_ui()
         self._wire_signals()
@@ -289,6 +290,18 @@ class MainWindow(Gtk.ApplicationWindow):
         self.lbl_creds = Gtk.Label(label="—", xalign=0)
         info.attach(self.lbl_creds, 1, 4, 2, 1)
 
+        info.attach(Gtk.Label(label="Скорость:", xalign=0), 0, 5, 1, 1)
+        speed_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.lbl_speed = Gtk.Label(label="—", xalign=0)
+        speed_box.pack_start(self.lbl_speed, True, True, 0)
+        self.btn_speed = Gtk.Button(label="Проверить")
+        self.btn_speed.set_tooltip_text(
+            "Замер пинга, скачивания и отдачи через текущий туннель.\n"
+            "Тратит ~20 МиБ скачивания и ~4 МиБ отдачи.")
+        self.btn_speed.connect("clicked", self._on_speed_clicked)
+        speed_box.pack_start(self.btn_speed, False, False, 0)
+        info.attach(speed_box, 1, 5, 2, 1)
+
         # Превью журнала
         page.pack_start(Gtk.Label(label="Последние события:", xalign=0), False, False, 0)
         self.view_preview, self.buf_preview, scr_preview = _log_view()
@@ -302,14 +315,17 @@ class MainWindow(Gtk.ApplicationWindow):
         page.set_border_width(12)
 
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        left.set_size_request(240, -1)
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.listbox = Gtk.ListBox()
-        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self.listbox.connect("row-selected", self._on_profile_row_selected)
-        scrolled.add(self.listbox)
-        left.pack_start(scrolled, True, True, 0)
+        left.set_size_request(260, -1)
+
+        # Поиск: нужен при десятках ключей — фильтрует по имени и серверу.
+        self.entry_search = Gtk.Entry()
+        self.entry_search.set_placeholder_text("Поиск ключей…")
+        self.entry_search.connect("changed", self._on_search_changed)
+        left.pack_start(self.entry_search, False, False, 0)
+
+        self.lbl_count = Gtk.Label(xalign=0)
+        self.lbl_count.set_markup("<small>0 ключей</small>")
+        left.pack_start(self.lbl_count, False, False, 0)
 
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, handler in (("Новый", self._on_profile_new),
@@ -318,6 +334,22 @@ class MainWindow(Gtk.ApplicationWindow):
             b.connect("clicked", handler)
             btn_box.pack_start(b, True, True, 0)
         left.pack_start(btn_box, False, False, 0)
+
+        btn_stale = Gtk.Button(label="Удалить неактивные…")
+        btn_stale.set_tooltip_text(
+            "Убрать ключи, которыми не пользовались дольше выбранного срока.")
+        btn_stale.connect("clicked", self._on_delete_stale)
+        left.pack_start(btn_stale, False, False, 0)
+
+        # Список занимает всё оставшееся место: кнопки сверху, у строк —
+        # только имя и сервер, чтобы держались при сотнях ключей.
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-selected", self._on_profile_row_selected)
+        scrolled.add(self.listbox)
+        left.pack_start(scrolled, True, True, 0)
         page.pack_start(left, False, False, 0)
 
         # Форма
@@ -335,7 +367,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.entry_link = Gtk.Entry()
         self.entry_link.set_hexpand(True)
         self.entry_link.set_placeholder_text(
-            "Ссылка на звонок VK или qwdtt://config?… — и нажмите Enter")
+            "Ссылка на звонок VK, wdtt://connect?… или несколько ключей — Enter")
         self.entry_link.connect("activate", self._on_profile_link_apply)
         btn_apply = Gtk.Button(label="Вставить")
         btn_apply.get_style_context().add_class("suggested-action")
@@ -347,8 +379,9 @@ class MainWindow(Gtk.ApplicationWindow):
         lbl_hint = Gtk.Label(xalign=0)
         lbl_hint.set_line_wrap(True)
         lbl_hint.set_markup(
-            "<small>Одна ссылка = один профиль. Сервер, пароль и настройки "
-            "берутся из текущего профиля — заполнять руками не нужно.</small>")
+            "<small>Одна ссылка = один профиль. Несколько ключей можно "
+            "вставить сразу — через пробел или с новой строки. Сервер, пароль "
+            "и настройки берутся из текущего профиля.</small>")
         form_box.pack_start(lbl_hint, False, False, 0)
 
         form_box.pack_start(grid, False, False, 0)
@@ -583,28 +616,58 @@ class MainWindow(Gtk.ApplicationWindow):
         finally:
             self._form_loading = was
 
+    def _on_search_changed(self, *_args) -> None:
+        """Фильтр списка по имени/серверу. Перестраиваем строки из
+        обработчика Entry, а не listbox — это безопасно для GTK."""
+        self._refresh_listbox()
+
+    def _matches_search(self, p: Profile) -> bool:
+        needle = (self.entry_search.get_text() or "").strip().lower()
+        if not needle:
+            return True
+        hay = f"{p.name} {p.peer}".lower()
+        return needle in hay
+
     def _refresh_listbox(self) -> None:
         """Полная перестройка строк. Вызывать ТОЛЬКО извне обработчиков
-        listbox (сохранение/создание/удаление/импорт)."""
+        listbox (сохранение/создание/удаление/импорт/поиск)."""
         was = self._form_loading
         self._form_loading = True
         try:
             for child in self.listbox.get_children():
                 self.listbox.remove(child)
+            shown = 0
             for p in self.store.profiles:
+                if not self._matches_search(p):
+                    continue
+                shown += 1
                 row = Gtk.ListBoxRow()
                 row.profile_id = p.id  # type: ignore[attr-defined]
-                label = Gtk.Label(label=p.name, xalign=0)
-                label.set_margin_top(6)
-                label.set_margin_bottom(6)
-                label.set_margin_start(8)
-                label.set_margin_end(8)
-                row.add(label)
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                name = Gtk.Label(label=p.name, xalign=0)
+                name.set_ellipsize(Pango.EllipsizeMode.END)
+                name.set_margin_start(8)
+                name.set_margin_end(8)
+                name.set_margin_top(6)
+                box.pack_start(name, False, False, 0)
+                sub = Gtk.Label(xalign=0)
+                sub.set_markup(f"<small>{GLib.markup_escape_text(p.peer or '—')}</small>")
+                sub.set_margin_start(8)
+                sub.set_margin_end(8)
+                sub.set_margin_bottom(6)
+                box.pack_start(sub, False, False, 0)
+                row.add(box)
                 self.listbox.add(row)
             self.listbox.show_all()
             row = self._row_for(self.store.active_id)
             if row is not None:
                 self.listbox.select_row(row)
+            total = len(self.store.profiles)
+            if shown == total:
+                text = f"<small>{total} ключей</small>"
+            else:
+                text = f"<small>показано {shown} из {total}</small>"
+            self.lbl_count.set_markup(text)
         finally:
             self._form_loading = was
 
@@ -716,6 +779,82 @@ class MainWindow(Gtk.ApplicationWindow):
         self._refresh_listbox()
         self._load_active_profile_to_form()
 
+    def _on_delete_stale(self, *_args) -> None:
+        """Удалить ключи, которыми не пользовались. Один диалог на всё."""
+        if len(self.store.profiles) <= 1:
+            _info_dialog(self, "Неактивные ключи",
+                         "Нечего удалять — всего один ключ.")
+            return
+        dlg = Gtk.Dialog(title="Удалить неактивные ключи",
+                         transient_for=self, flags=Gtk.DialogFlags.MODAL)
+        dlg.add_buttons(Gtk.ButtonsType.CANCEL, "Отмена",
+                        Gtk.ResponseType.OK, "Удалить")
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(10)
+        box.pack_start(Gtk.Label(
+            label="Какие ключи считать неактивными?", xalign=0),
+            False, False, 0)
+        combo = Gtk.ComboBoxText()
+        for key, title in (
+            ("never", "Никогда не подключались"),
+            ("7", "Не использовались больше 7 дней"),
+            ("30", "Не использовались больше 30 дней"),
+            ("90", "Не использовались больше 90 дней"),
+        ):
+            combo.append(key, title)
+        combo.set_active(0)
+        box.pack_start(combo, False, False, 0)
+        preview = Gtk.Label(xalign=0)
+        preview.set_line_wrap(True)
+        box.pack_start(preview, False, False, 0)
+
+        now = time.time()
+
+        def cutoff() -> float:
+            key = combo.get_active_id() or "never"
+            return 0.0 if key == "never" else now - int(key) * 86400
+
+        def candidates() -> list[Profile]:
+            lim = cutoff()
+            return [p for p in self.store.profiles
+                    if p.id != self.store.active_id and p.last_used < lim]
+
+        def update_preview(*_a) -> bool:
+            victims = candidates()
+            names = ", ".join(f"«{p.name}»" for p in victims[:6])
+            if len(victims) > 6:
+                names += f" и ещё {len(victims) - 6}"
+            preview.set_text(
+                f"Будет удалено: {len(victims)}\n{names}" if victims
+                else "Подходящих ключей нет.")
+            return False
+
+        combo.connect("changed", update_preview)
+        update_preview()
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        victims = candidates()
+        if not victims:
+            return
+        confirm = Gtk.MessageDialog(
+            transient_for=self, flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Удалить {len(victims)} неактивных ключей?")
+        ok = confirm.run() == Gtk.ResponseType.YES
+        confirm.destroy()
+        if not ok:
+            return
+        for p in victims:
+            self.store.remove(p.id)
+        self._refresh_profile_combo()
+        self._refresh_listbox()
+        self._load_active_profile_to_form()
+        self._append_log(f"[GUI] Удалено неактивных ключей: {len(victims)}")
+
     def _on_profile_save(self, *_args) -> None:
         p = self._current_profile()
         if p is None:
@@ -737,57 +876,94 @@ class MainWindow(Gtk.ApplicationWindow):
         box.set_spacing(8)
         box.set_border_width(10)
         label = Gtk.Label(
-            label="Ссылка на звонок VK (https://vk.com/call/join/…), хеш звонка, "
-                  "короткий ключ wdtt://host:56000:56001:9000:пароль:хеш "
-                  "или полный ключ qwdtt://config?peer=…&pass=…&hashes=…",
+            label="Вставьте одну или несколько ссылок — с новой строки или "
+                  "через пробел:\n"
+                  "  • ключ из бота  wdtt://connect?v=1&host=…\n"
+                  "  • короткий ключ  wdtt://host:56000:56001:9000:пароль:хеш\n"
+                  "  • звонок VK  https://vk.com/call/join/…\n"
+                  "  • полный ключ  qwdtt://config?peer=…&pass=…&hashes=…",
             xalign=0)
         label.set_line_wrap(True)
-        entry = Gtk.Entry()
-        entry.set_width_chars(60)
+        view = Gtk.TextView()
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_monospace(True)
+        scr = Gtk.ScrolledWindow()
+        scr.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scr.set_size_request(560, 160)
+        scr.add(view)
         box.pack_start(label, False, False, 0)
-        box.pack_start(entry, False, False, 0)
+        box.pack_start(scr, False, False, 0)
         box.show_all()
         resp = dlg.run()
-        text = entry.get_text()
+        buf = view.get_buffer()
+        start, end = buf.get_bounds()
+        text = buf.get_text(start, end, True)
         dlg.destroy()
         if resp != Gtk.ResponseType.OK:
             return
-        profile, err = parse_any_link(text, self.store.active)
-        if profile is None:
-            _error_dialog(self, "Не разобрана ссылка", err)
+        profiles, errors = parse_links(text, self.store.active)
+        if not profiles:
+            _error_dialog(self, "Ничего не разобрано",
+                          "\n".join(errors) or LINK_HELP)
             return
-        self._adopt_profile(profile)
-        self._append_log(f"[GUI] Импортирован профиль «{profile.name}»")
+        added = self._adopt_profiles(profiles)
+        for p in profiles:
+            self._append_log(f"[GUI] Импортирован профиль «{p.name}»")
+        if errors:
+            for e in errors[:5]:
+                self._append_log(f"[GUI] пропущено: {e}")
+        _info_dialog(self, "Импорт",
+                     f"Добавлено профилей: {added}"
+                     + (f"\nПропущено ссылок: {len(errors)}" if errors else ""))
 
     def _adopt_profile(self, profile: Profile) -> Profile:
-        """Добавить профиль либо обновить существующий с такими же хешами.
+        """Добавить один профиль (обёртка над пачкой, см. _adopt_profiles)."""
+        self._adopt_profiles([profile])
+        if not profile.peer or not profile.password:
+            return profile
+        for p in self.store.profiles:
+            if p.peer == profile.peer and p.password == profile.password:
+                return p
+        return profile
 
-        Повторная вставка той же ссылки не плодит дубликаты: хеши
-        объединяются, id и device_id текущего профиля сохраняются.
+    def _adopt_profiles(self, profiles: list[Profile]) -> int:
+        """Добавить пачку профилей с одним обновлением списка.
+
+        Дедупликация по паре «адрес + пароль», а не по хешам VK: два разных
+        VPN-ключа часто дают одни и те же хеши звонков, но разные пароли и
+        серверы — склеивать их нельзя. Повторная вставка той же ссылки
+        дубликатов не плодит, а новые хеши добавляются к своему ключу.
+
+        Важно для большого количества ключей: список и combo перестраиваются
+        один раз на всю пачку, а не на каждый профиль.
         """
-        new_hashes = profile.hash_list()
-        target = None
-        if new_hashes:
-            for p in self.store.profiles:
-                if set(new_hashes) & set(p.hash_list()):
-                    target = p
-                    break
-        if target is None:
-            self.store.add(profile)
-            result = profile
-        else:
-            for f in ("peer", "password", "workers", "listen_port", "mode",
-                      "socks_addr", "account_per_hash", "obfs", "go_dns",
+        added = 0
+        for profile in profiles:
+            target = None
+            if profile.peer and profile.password:
+                for p in self.store.profiles:
+                    if p.peer == profile.peer and p.password == profile.password:
+                        target = p
+                        break
+            if target is None:
+                self.store.add(profile)
+                added += 1
+                continue
+            for f in ("workers", "listen_port", "mode", "socks_addr",
+                      "account_per_hash", "obfs", "go_dns",
                       "turn_port", "turn_transport", "diag_key"):
                 setattr(target, f, getattr(profile, f))
+            if profile.name:
+                target.name = profile.name
             target.hashes = ",".join(dict.fromkeys(
                 target.hash_list() + profile.hash_list()))
             self.store.update(target)
-            result = target
         self._refresh_profile_combo()
         self._refresh_listbox()
-        self._load_form(result)
-        return result
+        active = self.store.active
+        if active is not None:
+            self._load_form(active)
+        return added
 
     def _on_profile_link_apply(self, *_args) -> None:
         text = self.entry_link.get_text().strip()
@@ -795,15 +971,21 @@ class MainWindow(Gtk.ApplicationWindow):
             _error_dialog(self, "Пустая ссылка",
                           "Вставьте ссылку на звонок VK, wdtt://… или qwdtt://config?…")
             return
-        profile, err = parse_any_link(text, self.store.active)
-        if profile is None:
-            _error_dialog(self, "Не разобрана ссылка", err)
+        profiles, errors = parse_links(text, self.store.active)
+        if not profiles:
+            _error_dialog(self, "Не разобрана ссылка",
+                          "\n".join(errors) or LINK_HELP)
             return
         before = {p.id for p in self.store.profiles}
-        result = self._adopt_profile(profile)
+        added = self._adopt_profiles(profiles)
         self.entry_link.set_text("")
-        mark = "создан" if result.id not in before else "обновлён"
-        self._append_log(f"[GUI] Профиль «{result.name}» {mark} из ссылки")
+        names = ", ".join(f"«{p.name}»" for p in profiles[:3])
+        if len(profiles) > 3:
+            names += f" и ещё {len(profiles) - 3}"
+        mark = f"новых: {added}" if added else "все уже были — обновлены"
+        self._append_log(f"[GUI] Профили {names}: {mark}")
+        for e in errors[:5]:
+            self._append_log(f"[GUI] пропущено: {e}")
         self.notebook.set_current_page(PAGE_PROFILES)
 
     def _on_profile_export(self, *_args) -> None:
@@ -989,12 +1171,22 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connecting = False
         self.btn_connect.set_label("Отключить")
         self.btn_connect.set_sensitive(True)
+        self._touch_profile(profile)
         if profile.mode == "vpn":
             self._set_state("Клиент запущен — ждём WireGuard-конфиг…")
         else:
             self._set_state("Клиент запущен — ждём SOCKS5…")
         self._update_creds_label()
         return False
+
+    def _touch_profile(self, profile: Profile) -> None:
+        """Запомнить момент использования — по нему потом считаем,
+        какие ключи неактивны и их можно удалить."""
+        try:
+            profile.last_used = time.time()
+            self.store.update(profile)
+        except Exception:  # noqa: BLE001 — не мешать подключению
+            pass
 
     def _connect_failed(self, message: str) -> bool:
         self._connecting = False
@@ -1213,6 +1405,59 @@ class MainWindow(Gtk.ApplicationWindow):
             self._append_log(f"[GUI] {addr} скопирован в буфер обмена")
         except Exception:  # noqa: BLE001
             _info_dialog(self, "SOCKS5", addr)
+
+    # ── Скорость ───────────────────────────────────────────────────────────
+
+    def _on_speed_clicked(self, *_args) -> None:
+        """Замер скорости в фоне: GTK-вызовы — только через idle_add."""
+        if self._speed_running:
+            return
+        profile = self._profile
+        connected = self.client.is_running or self._connecting
+        proxy: str | None = None
+        if connected and profile is not None and profile.mode == "socks":
+            proxy = profile.socks_addr
+        if not connected:
+            self._append_log("[GUI] Скорость: замер БЕЗ туннеля "
+                             "(не подключено) — цифры прямого канала")
+        elif proxy:
+            self._append_log(f"[GUI] Скорость: через SOCKS5 {proxy}")
+        else:
+            self._append_log("[GUI] Скорость: через системный VPN")
+
+        self._speed_running = True
+        self.btn_speed.set_sensitive(False)
+        self.btn_speed.set_label("Замер…")
+        self.lbl_speed.set_text("идёт замер…")
+        threading.Thread(target=self._speed_worker, args=(proxy,),
+                         daemon=True).start()
+
+    def _speed_worker(self, proxy: str | None) -> None:
+        from . import speed
+        result = speed.run(proxy)
+
+        def done() -> bool:
+            self._speed_running = False
+            self.btn_speed.set_sensitive(True)
+            self.btn_speed.set_label("Проверить")
+            ping = result["ping_ms"]
+            ping_txt = f"{ping:.0f} мс" if ping else "—"
+            if result["error"] and not result["down_bps"]:
+                self.lbl_speed.set_text(f"ошибка: {result['error'][:60]}")
+                self._append_log(f"[GUI] Скорость: {result['error']}")
+                return False
+            text = (f"пинг {ping_txt}  ↓ {result['down_text']}"
+                    f"  ↑ {result['up_text']}")
+            self.lbl_speed.set_text(text)
+            msg = (f"Скорость (пинг {ping_txt}): "
+                   f"↓ {result['down_text']} за {result['down_s']:.1f} с, "
+                   f"↑ {result['up_text']} за {result['up_s']:.1f} с")
+            if result["error"]:
+                msg += f", частично: {result['error']}"
+            self._append_log(f"[GUI] {msg}")
+            return False
+
+        GLib.idle_add(done)
 
     # ── Выход ───────────────────────────────────────────────────────────────
 

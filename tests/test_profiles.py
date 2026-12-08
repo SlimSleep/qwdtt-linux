@@ -11,12 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from qwdtt_gui.profiles import (  # noqa: E402
     LINK_HELP, Profile, default_profile, derived_profile, extract_vk_hash,
-    parse_any_link, parse_hashes, parse_link, parse_wdtt_link, strip_vk_hash,
+    parse_any_link, parse_hashes, parse_link, parse_links, parse_wdtt_link,
+    split_links, strip_vk_hash,
 )
 
-# Выдуманный хеш той же формы (base64url, 43 символа) — реальные хеши
+# Выдуманные хеши той же формы (base64url, 43 символа) — реальные хеши
 # в репозиторий не попадают: по хешу можно зайти в чужой звонок.
 HASH = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+HASH2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 fails: list[str] = []
 
 
@@ -111,6 +113,69 @@ def main() -> int:
           parse_wdtt_link("wdtt://h:56000:1:2:pass:") is None)
     check("wdtt мусор -> LINK_HELP", parse_any_link("wdtt://oops", base)[0] is None)
     check("wdtt подсказка в LINK_HELP", "wdtt://" in LINK_HELP)
+
+    # ── wdtt://connect?v=1 (новая query-форма из бота) ────────────────────
+    def q(**kw) -> str:
+        from urllib.parse import quote
+        return "wdtt://connect?" + "&".join(
+            f"{k}={quote(str(v), safe='')}" for k, v in kw.items())
+
+    good = q(v=1, host="de.example.org", dtls=56000, wg=56001, local=9000,
+             password="Pass1234567890ab",
+             hashes=f"{HASH},{HASH2}", name="@myvpn")
+    pq, errq = parse_any_link(good, base)
+    check("connect разобран", pq is not None, errq)
+    if pq is not None:
+        check("connect name из ссылки", pq.name == "@myvpn", pq.name)
+        check("connect peer", pq.peer == "de.example.org:56000", pq.peer)
+        check("connect password", pq.password == "Pass1234567890ab")
+        check("connect все хеши", pq.hash_list() == [HASH, HASH2],
+              str(pq.hash_list()))
+        check("connect local -> listen_port", pq.listen_port == 9000,
+              str(pq.listen_port))
+        check("connect наследует режим", pq.mode == base.mode)
+        check("connect наследует воркеров", pq.workers == base.workers)
+    check("connect без host", parse_wdtt_link(
+        q(v=1, dtls=56000, password="x" * 12, hashes=HASH)) is None)
+    check("connect без пароля", parse_wdtt_link(
+        q(v=1, host="h", dtls=56000, hashes=HASH)) is None)
+    check("connect без хешей", parse_wdtt_link(
+        q(v=1, host="h", dtls=56000, password="x" * 12)) is None)
+    check("connect битый порт", parse_wdtt_link(
+        q(v=1, host="h", dtls="0", password="x" * 12, hashes=HASH)) is None)
+    check("connect не трогает qwdtt",
+          parse_wdtt_link(link) is None)
+
+    # ── несколько ссылок сразу ────────────────────────────────────────────
+    two = good + "\n" + q(v=1, host="de.example.org", dtls=56000,
+                          password="Other1234567890", hashes=HASH, name="@v2")
+    many, e2 = parse_links(two, base)
+    check("split: 2 ссылки", len(many) == 2, str(len(many)))
+    check("split: без ошибок", e2 == [], str(e2))
+    check("split: пароли разные",
+          len({p.password for p in many}) == 2)
+    check("split: имена разные",
+          [p.name for p in many] == ["@myvpn", "@v2"])
+    check("split: дубль не плодится",
+          len(parse_links(good + " " + good, base)[0]) == 1)
+    check("split: мусор не валит остальное",
+          len(parse_links("просто текст\n" + good, base)[0]) == 1)
+    check("split: пусто -> ошибка",
+          parse_links("   ", base) == ([], ["Пустая ссылка."]))
+    check("split_links: запятые внутри не рвёт",
+          split_links(f"{good},{good}") == [good])
+    # Одинаковые хеши, но разные VPN — это разные профили
+    check("одинаковые хеши -> 2 профиля",
+          len({p.password for p in many}) == 2)
+
+    # ── несколько голых хешей через запятую ───────────────────────────────
+    check("несколько голых хешей",
+          parse_any_link(f"{HASH},{HASH2}", base)[0].hash_list() == [HASH, HASH2])
+
+    # ── last_used ─────────────────────────────────────────────────────────
+    check("last_used по умолчанию 0", base.last_used == 0.0)
+    check("last_used не ломает round-trip",
+          Profile.from_dict(base.to_dict()).last_used == 0.0)
 
     # ── derived_profile: настройки есть, хешей нет ────────────────────────
     d = derived_profile(base, "Новый")
