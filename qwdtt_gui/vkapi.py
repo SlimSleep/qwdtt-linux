@@ -92,11 +92,17 @@ class VkSession:
 
     def save(self, path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False), encoding="utf-8")
+        # Сначала временный файл со своими правами, потом подмена: запись
+        # напрямую успела бы создать файл с umask (0644) и только потом
+        # сузить права — окно, в которое куки VK видны другим пользователям.
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False),
+                       encoding="utf-8")
         try:
-            path.chmod(0o600)
+            tmp.chmod(0o600)
         except OSError:
             pass
+        tmp.replace(path)
 
 
 class VkJoiner:

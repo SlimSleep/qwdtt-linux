@@ -162,6 +162,13 @@ class ProfileStore:
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        # В файле — пароли VPN и хеши звонков: write_text() берёт umask
+        # (обычно 0644), поэтому сузим права до своих, пока файл не увидели
+        # другие пользователи.
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
         tmp.replace(self.path)
 
     def get(self, profile_id: str) -> Profile | None:

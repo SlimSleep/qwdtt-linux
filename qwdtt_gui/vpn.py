@@ -29,6 +29,17 @@ IP = "/usr/bin/ip"
 #     поэтому роутерный DNS 192.168.0.1 продолжает работать.
 DNS_LINE_PREFIX = "dns"
 
+# Ключи, которые мы выкидываем из присланного клиентом wg-turn.conf.
+# wg-quick исполняет PreUp/PostUp/PreDown/PostDown от имени root, поэтому
+# подставная строка в конфиге равна запуску своей команды под root —
+# файл пишет не мы, значит и читаем мы только то, что сами понимаем.
+# SaveConfig при down переписал бы конфиг (включая наши хуки), Table/
+# FwMark меняют маршрутизацию вопреки нашей схеме обхода.
+_WG_DROPPED_KEYS = frozenset({
+    "preup", "predown", "postup", "postdown",
+    "saveconfig", "table", "fwmark",
+})
+
 # DoH/UDP DNS, которые wdtt-client использует сам («-go-dns yandex»:
 # 77.88.8.8/77.88.8.1 по UDP, плюс DoH-запасные 1.1.1.1 и 8.8.8.8).
 # Их не должно уносить в туннель: резолвер клиента нужен ему ещё до
@@ -193,8 +204,12 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
         if key == DNS_LINE_PREFIX:
             removed = True
             continue
-        if key in ("postup", "postdown"):
-            dropped_hooks = True    # не дублируем хуки при повторной правке
+        if key in _WG_DROPPED_KEYS:
+            # Хуки wg-quick выполняются root'ом — конфиг пишет клиент,
+            # а не мы, поэтому чужие PreUp/PostUp тут не проходят (см.
+            # _WG_DROPPED_KEYS). Свои обходные хуки добавляем ниже.
+            if key in ("postup", "postdown"):
+                dropped_hooks = True    # не дублируем хуки при повторной правке
             continue
         out_lines.append(line)
     if insert_at is None:
@@ -215,6 +230,11 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
         except OSError as exc:
             notes.append(f"[GUI] не переписать {path}: {exc}")
             return notes
+    # В конфиге приватный ключ — держим его своими (write_text берёт umask).
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
     try:
         if bypass:
             bypass_file(path).write_text("\n".join(bypass) + "\n",
@@ -327,6 +347,47 @@ def _bg(fn: Callable[[], tuple[bool, str]], done: Callable[[bool, str], None]) -
     threading.Thread(target=worker, daemon=True).start()
 
 
+def sanitize_hooks(conf: Path) -> None:
+    """Оставить в конфиге только наши хуки.
+
+    wg-quick (root) исполняет PreUp/PostUp/PreDown/PostDown из секции
+    [Interface], а файл между подъёмом и снятием может переписать клиент.
+    Чужие команды выкидываем, свои узнаём по точному тексту, который
+    писали сами; данные (Endpoint, AllowedIPs …) не трогаем.
+    """
+    try:
+        text = conf.read_text(encoding="utf-8")
+    except OSError:
+        return
+    keep: set[str] = set()
+    bypass = read_bypass(conf)
+    if bypass:
+        keep = {"PostUp = " + _hook_up(bypass),
+                "PostDown = " + _hook_down(bypass)}
+    out: list[str] = []
+    changed = False
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0]
+        key = stripped.split("=", 1)[0].strip().lower()
+        if key in ("postup", "postdown"):
+            if line.strip() in keep:
+                out.append(line)
+            else:
+                changed = True
+            continue
+        if key in _WG_DROPPED_KEYS:
+            changed = True
+            continue
+        out.append(line)
+    if not changed:
+        return
+    try:
+        conf.write_text("\n".join(out) + "\n", encoding="utf-8")
+        conf.chmod(0o600)
+    except OSError:
+        pass
+
+
 def wg_up(conf: Path, done: Callable[[bool, str], None]) -> None:
     """wg-quick up <conf> (root). done(ok, вывод) вызывается в фоновом потоке."""
     if interface_exists():
@@ -341,6 +402,9 @@ def wg_up(conf: Path, done: Callable[[bool, str], None]) -> None:
 
 def wg_down(conf: Path, done: Callable[[bool, str], None]) -> None:
     def work() -> tuple[bool, str]:
+        # wg-quick down исполняет PreDown/PostDown root'ом, а конфиг мог
+        # переписать клиент — оставляем только наши хуки (см. sanitize_hooks).
+        sanitize_hooks(conf)
         cmd = _root_cmd()
         if not cmd and os.geteuid() != 0:
             return False, "нет pkexec/sudo для остановки туннеля"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import sys
 import threading
@@ -40,8 +41,10 @@ LOG_TAG_COLORS = {
 
 # Постоянный журнал на диске: in-memory буфер теряется при выходе,
 # а без него невозможно разобрать, почему сессия оборвалась.
-LOG_FILE = paths.DATA_DIR / "gui.log"
+LOG_FILE = paths.LOG_FILE
 LOG_FILE_MAX = 512 * 1024          # ротация после 512 КБ
+LOG_BUF_MAX = 1500                 # строк в видимом журнале до обрезки
+LOG_BUF_KEEP = 500                 # сколько строк оставляем после обрезки
 _log_file_lock = threading.Lock()
 
 # Python-стек на фатальных сигналах. Падения GTK/WebKit (SIGSEGV) дают
@@ -62,6 +65,62 @@ def _enable_crash_log() -> None:
         pass
 
 
+# Флаги, значения которых нельзя писать в журнал: пароль VPN, хеши
+# звонков VK (по хешу можно зайти в чужой звонок), device-id.
+_SECRET_FLAGS = {"-password", "-vk", "-device-id", "-vk-creds-file"}
+
+
+def _scrub_argv(argv: list[str]) -> str:
+    """Строка для журнала: секреты заменены на «…», длинное — обрезано.
+
+    `gui.log` лежит на диске и ротируется, поэтому считаем его враждебным:
+    пароль из командной строки в нём оставаться не должен.
+    """
+    out: list[str] = []
+    hide_next = False
+    for a in argv:
+        if hide_next:
+            out.append("…")
+            hide_next = False
+            continue
+        if a in _SECRET_FLAGS:
+            out.append(a)
+            hide_next = True
+            continue
+        out.append(a if len(a) < 60 else a[:57] + "…")
+    return " ".join(out)
+
+
+# То же, что _scrub_argv, но для уже написанного журнала: старые версии
+# писали команду целиком, и пароли лежат на диске в gui.log(.1).
+_SECRET_ARG_RE = re.compile(
+    r"(-password|-vk-creds-file|-vk|-device-id)([ \t]+)([^\s]+)")
+# Клиент в diag-режиме умеет печатать конфиг целиком, а там приватный ключ.
+_PRIVATE_KEY_RE = re.compile(r"(PrivateKey[ \t]*[:=][ \t]*)\S+")
+
+
+def _scrub_text(text: str) -> str:
+    """Убрать секреты из строки, которая уйдёт в журнал."""
+    text = _SECRET_ARG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}…", text)
+    return _PRIVATE_KEY_RE.sub(r"\1…", text)
+
+
+def _scrub_log_file(path: Path) -> None:
+    """Вырезать значения секретных флагов из существующего журнала."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    new = _scrub_text(text)
+    if new == text:
+        return
+    try:
+        path.write_text(new, encoding="utf-8")
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 def _persist_log(stamp: str, text: str) -> None:
     """Дописать строку в gui.log (с ротацией). Ошибки файла не должны
     ронять GUI — поэтому весь блок под try/except."""
@@ -72,10 +131,14 @@ def _persist_log(stamp: str, text: str) -> None:
                 try:
                     rotated.unlink(missing_ok=True)
                     LOG_FILE.replace(rotated)
+                    rotated.chmod(0o600)
                 except OSError:
                     pass
             with open(LOG_FILE, "a", encoding="utf-8") as fh:
                 fh.write(f"{stamp}  {text}\n")
+            # Журнал создан open()'ом — он берёт umask (обычно 0644),
+            # а в нём бывает диагностическая информация. Сужаем.
+            LOG_FILE.chmod(0o600)
     except Exception:  # noqa: BLE001 — журнал не должен ломать приложение
         pass
 
@@ -348,6 +411,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.listbox.connect("row-selected", self._on_profile_row_selected)
+        # Фильтр поиска — штатный механизм GtkListBox: строки не пересоздаём
+        # на каждую букву (при сотнях ключей это заметная задержка).
+        self.listbox.set_filter_func(self._filter_row)
         scrolled.add(self.listbox)
         left.pack_start(scrolled, True, True, 0)
         page.pack_start(left, False, False, 0)
@@ -506,11 +572,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self.client.connect("exited", self._on_client_exited)
         self.vk_tab.connect("session-changed", self._on_session_changed)
         self.vk_tab.connect("config-link", self._on_config_link)
+        self.vk_tab.connect("log", self._append_log)
 
     # ── Журнал ──────────────────────────────────────────────────────────────
 
     def _append_log(self, text: str) -> bool:
-        text = str(text)
+        text = _scrub_text(str(text))   # секреты не должны жить в журнале
         if len(text) > 2000:
             text = text[:2000] + " …"
         stamp = time.strftime("%H:%M:%S")
@@ -534,6 +601,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.buf_log.insert_with_tags_by_name(end, line, tag)
         else:
             self.buf_log.insert(end, line)
+        self._trim_log_buffer()
         if self.chk_autoscroll.get_active():
             try:
                 self.view_log.scroll_to_iter(self.buf_log.get_end_iter(),
@@ -544,6 +612,22 @@ class MainWindow(Gtk.ApplicationWindow):
         preview = "".join(f"{l}\n" for l in list(self._log_lines)[-15:])
         self.buf_preview.set_text(preview)
         return False
+
+    def _trim_log_buffer(self) -> None:
+        """Не давать TextBuffer расти без границ.
+
+        Сессия живёт часами, а строки журнала тут бывают длинными: без
+        обрезки виджет съедает память и тормозит прокрутку.
+        """
+        try:
+            total = self.buf_log.get_line_count()
+            if total <= LOG_BUF_MAX:
+                return
+            start = self.buf_log.get_iter_at_line(total - LOG_BUF_KEEP)
+            end = self.buf_log.get_end_iter()
+            self.buf_log.delete(start, end)
+        except Exception:  # noqa: BLE001 — обрезка не должна ломать журнал
+            pass
 
     def _clear_log(self) -> None:
         self.buf_log.set_text("")
@@ -617,9 +701,36 @@ class MainWindow(Gtk.ApplicationWindow):
             self._form_loading = was
 
     def _on_search_changed(self, *_args) -> None:
-        """Фильтр списка по имени/серверу. Перестраиваем строки из
-        обработчика Entry, а не listbox — это безопасно для GTK."""
-        self._refresh_listbox()
+        """Фильтр списка по имени/серверу.
+
+        Строки НЕ пересоздаём: меняем только предикат штатного фильтра
+        GtkListBox, иначе на каждой букве при сотнях ключей GTK разбирал
+        бы и собирал бы строки заново.
+        """
+        self._apply_search_filter()
+
+    def _filter_row(self, row) -> bool:
+        """Предикат фильтра GtkListBox. Только читает — трогать список
+        из него нельзя (правило против SIGSEGV)."""
+        profile = self.store.get(getattr(row, "profile_id", None))
+        return bool(profile) and self._matches_search(profile)
+
+    def _apply_search_filter(self) -> None:
+        """Переоценить видимость строк и обновить счётчик."""
+        try:
+            self.listbox.invalidate_filter()
+        except Exception:  # noqa: BLE001 — фильтр не должен ломать страницу
+            pass
+        self._update_count_label()
+
+    def _update_count_label(self) -> None:
+        total = len(self.store.profiles)
+        shown = sum(1 for p in self.store.profiles if self._matches_search(p))
+        if shown == total:
+            text = f"<small>{total} ключей</small>"
+        else:
+            text = f"<small>показано {shown} из {total}</small>"
+        self.lbl_count.set_markup(text)
 
     def _matches_search(self, p: Profile) -> bool:
         needle = (self.entry_search.get_text() or "").strip().lower()
@@ -636,11 +747,10 @@ class MainWindow(Gtk.ApplicationWindow):
         try:
             for child in self.listbox.get_children():
                 self.listbox.remove(child)
-            shown = 0
             for p in self.store.profiles:
-                if not self._matches_search(p):
-                    continue
-                shown += 1
+                # Строку строим для каждого ключа, а не только для
+                # подходящих под поиск: иначе поиск пришлось бы делать
+                # перестройкой всего списка на каждое нажатие клавиши.
                 row = Gtk.ListBoxRow()
                 row.profile_id = p.id  # type: ignore[attr-defined]
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
@@ -659,15 +769,11 @@ class MainWindow(Gtk.ApplicationWindow):
                 row.add(box)
                 self.listbox.add(row)
             self.listbox.show_all()
+            # show_all() показал бы и те строки, что убраны поиском.
+            self._apply_search_filter()
             row = self._row_for(self.store.active_id)
             if row is not None:
                 self.listbox.select_row(row)
-            total = len(self.store.profiles)
-            if shown == total:
-                text = f"<small>{total} ключей</small>"
-            else:
-                text = f"<small>показано {shown} из {total}</small>"
-            self.lbl_count.set_markup(text)
         finally:
             self._form_loading = was
 
@@ -1114,9 +1220,13 @@ class MainWindow(Gtk.ApplicationWindow):
         run_dir = paths.run_dir_for(profile.id)
         creds_file = run_dir / "vk-creds.json"
         try:
-            creds_file.write_text(VkJoiner.creds_file_payload(creds),
-                                  encoding="utf-8")
-            creds_file.chmod(0o600)
+            # os.open с правами: write_text сначала создаёт 0644 (umask)
+            # и лишь потом chmod — а тут лежат access_token'ы VK.
+            fd = os.open(creds_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(VkJoiner.creds_file_payload(creds))
+            creds_file.chmod(0o600)   # старый файл мог иметь чужие права
         except OSError as exc:
             GLib.idle_add(self._connect_failed, f"не записать creds: {exc}")
             return
@@ -1161,8 +1271,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._shutting_down:
             return False
         self._wg_conf = run_dir / "wg-turn.conf"
-        self._append_log("[GUI] Запуск: " + " ".join(
-            a if len(a) < 60 else a[:57] + "…" for a in argv))
+        self._append_log("[GUI] Запуск: " + _scrub_argv(argv))
         if not self.client.start(argv, run_dir):
             self._connecting = False
             self.btn_connect.set_sensitive(True)
@@ -1513,6 +1622,12 @@ class QWDTTApp(Gtk.Application):
 def main(argv: list[str] | None = None) -> int:
     _enable_crash_log()
     paths.ensure_dirs()
+    # Старые версии писали команду запуска целиком — вычищаем пароли
+    # из уже накопленных журналов (gui.log и ротации).
+    _scrub_log_file(LOG_FILE)
+    _scrub_log_file(LOG_FILE.with_suffix(".log.1"))
+    paths.restrict(LOG_FILE)
+    paths.restrict(LOG_FILE.with_suffix(".log.1"))
     app = QWDTTApp()
 
     def on_sigint() -> bool:

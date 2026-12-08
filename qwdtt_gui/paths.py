@@ -17,6 +17,9 @@ VK_SESSION_FILE = CONFIG_DIR / "vk-session.json"
 # Постоянное хранилище кук WebKit2 (иначе вход в VK не переживает перезапуск).
 COOKIE_DB = DATA_DIR / "cookies.sqlite"
 MACHINE_ID_FILE = CONFIG_DIR / "machine-id"
+# Журнал работы: бывает полезен для диагностики, но в нём раньше жили
+# пароли из командной строки — держим закрытым и ротируем.
+LOG_FILE = DATA_DIR / "gui.log"
 
 def _find_client() -> Path:
     """Где лежит wdtt-client.
@@ -53,6 +56,21 @@ def ensure_dirs() -> None:
         CONFIG_DIR.chmod(0o700)
         DATA_DIR.chmod(0o700)
         RUN_DIR.chmod(0o700)
+    except OSError:
+        pass
+    # Файлы с секретами: пароли VPN, хеши звонков, куки VK-сессии.
+    # Могли пострадать от старых версий (0644) или от umask — подправляем
+    # на каждом старте, это дешевле, чем ловить момент записи.
+    for f in (PROFILES_FILE, VK_SESSION_FILE, COOKIE_DB, LOG_FILE):
+        restrict(f)
+
+
+def restrict(path: Path, mode: int = 0o600) -> None:
+    """Сузить права файла до owner-only. Ошибки игнорируем: не мешать
+    работе программы из-за прав на уже существующем файле."""
+    try:
+        if path.exists():
+            path.chmod(mode)
     except OSError:
         pass
 

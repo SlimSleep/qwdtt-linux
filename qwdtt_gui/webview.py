@@ -13,7 +13,7 @@ gi.require_version("Soup", "3.0")
 
 from gi.repository import GLib, GObject, Gtk, Soup, WebKit2  # noqa: E402
 
-from .paths import COOKIE_DB, VK_SESSION_FILE  # noqa: E402
+from .paths import COOKIE_DB, VK_SESSION_FILE, restrict  # noqa: E402
 from .vkapi import VkSession  # noqa: E402
 
 # Перехват ответа captchaNotRobot.check → success_token (порт interceptorJSCode
@@ -95,6 +95,12 @@ def configure_cookie_storage() -> None:
     except Exception:  # noqa: BLE001
         return
     _restore_saved_cookies(cm)
+    # WebKit создаёт cookies.sqlite сам (umask → 0644), а внутри — куки
+    # сессии VK. Сузим права, когда файл уже появился.
+    def _lock_db() -> bool:
+        restrict(COOKIE_DB)
+        return False
+    GLib.timeout_add_seconds(5, _lock_db)
 
 
 def _restore_saved_cookies(cm: WebKit2.CookieManager) -> None:
@@ -151,6 +157,8 @@ class VkTab(Gtk.Box):
         "session-changed": (GObject.SignalFlags.RUN_FIRST, None, (bool,)),
         # ссылка qwdtt://config, открытая в WebView — предложить импорт
         "config-link": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # сообщение для журнала GUI (блокировки навигации и т.п.)
+        "log": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
     }
 
     def __init__(self) -> None:
@@ -249,12 +257,32 @@ class VkTab(Gtk.Box):
             self.entry_url.set_text(uri)
 
     def _on_decide_policy(self, view, decision, decision_type) -> bool:
-        if decision_type != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+        if decision_type not in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
+                                 WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
             return False
-        uri = decision.get_navigation_action().get_request().get_uri() or ""
+        nav = decision.get_navigation_action()
+        uri = nav.get_request().get_uri() or ""
         if uri.startswith("qwdtt://") or uri.startswith("qwdtt:config"):
             decision.ignore()
-            self.emit("config-link", uri)
+            # Ссылку-конфиг подсовывает страница, а не пользователь, только
+            # если её отдают без клика: мимоходом не грузим чужие профили.
+            if nav.is_user_gesture():
+                self.emit("config-link", uri)
+            else:
+                self.emit("log", "[VK] заблокирована ссылка qwdtt:// "
+                                 "без действия пользователя")
+            return True
+        scheme = uri.split(":", 1)[0].lower()
+        if scheme not in ("http", "https", "about", "data", "blob"):
+            # file:// и прочие локальные схемы в окне с куками VK не
+            # должны открываться ни по адресной строке, ни по клику.
+            decision.ignore()
+            self.emit("log", f"[VK] заблокирована схема «{scheme}»: {uri[:80]}")
+            return True
+        if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            # Всплывающих окон не заводим: в окне с сессией VK это лишняя
+            # поверхность, а нужный контент всегда открывается в этой вкладке.
+            decision.ignore()
             return True
         return False
 
