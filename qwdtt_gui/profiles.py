@@ -87,13 +87,19 @@ class Profile:
         return parse_hashes(self.hashes)
 
     def device_id_for(self, h: str) -> str:
-        """Постоянный device_id на пару «машина + звонок» (как в VkApiJoin.kt)."""
+        """Постоянный device_id только на машину (без привязки к хешу звонка).
+
+        Раньше ID считали от «машина + хеш», поэтому на одном ПК с 4 хешами
+        сервер видел 4 разных устройства и расходовал лимит подписки.
+        Теперь ID зависит только от machine_id — все подписки с этого ПК —
+        одно устройство. Аргумент h оставлен для совместимости вызова.
+        """
         import uuid as _uuid
 
-        key = self.device_ids.get(h)
+        key = self.device_ids.get("machine")
         if not key:
-            key = str(_uuid.uuid5(_uuid.NAMESPACE_DNS, f"qwdtt-gui:{machine_id()}:{h}"))
-            self.device_ids[h] = key
+            key = str(_uuid.uuid5(_uuid.NAMESPACE_DNS, f"qwdtt-gui:{machine_id()}"))
+            self.device_ids["machine"] = key
         return key
 
     def to_dict(self) -> dict:
