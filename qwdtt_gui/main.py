@@ -18,7 +18,7 @@ gi.require_version("WebKit2", "4.1")
 
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import paths  # noqa: E402
+from . import __version__, paths  # noqa: E402
 from .client import ClientSupervisor  # noqa: E402
 from .profiles import (LINK_HELP, Profile, ProfileStore, build_link,  # noqa: E402
                        derived_profile, parse_any_link, parse_links)
@@ -344,6 +344,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self.status_state.set_hexpand(True)
         self.status_stats = Gtk.Label(label="")
         bar.pack_start(self.status_state, True, True, 0)
+        # Версия внизу: видно, какой релиз реально запущен.
+        ver = Gtk.Label(label=f"qWDTT {__version__}")
+        ver.get_style_context().add_class("dim-label")
+        bar.pack_end(ver, False, False, 0)
         bar.pack_end(self.status_stats, False, False, 0)
         outer.pack_end(bar, False, False, 0)
 
@@ -471,6 +475,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self.lbl_count.set_markup("<small>0 ключей</small>")
         self.lbl_count.get_style_context().add_class("dim-label")
         left.pack_start(self.lbl_count, False, False, 0)
+
+        # Главное действие страницы: добавить новые подключения.
+        btn_add = Gtk.Button(label="Добавить подключение…")
+        btn_add.get_style_context().add_class("suggested-action")
+        btn_add.set_tooltip_text(
+            "Вставить ключи из бота, целое сообщение или файл с ключами")
+        btn_add.connect("clicked", self._on_profile_import)
+        left.pack_start(btn_add, False, False, 0)
 
         # «Новый» и «Удалить» — одна связанная группа, как в GNOME.
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -620,7 +632,7 @@ class MainWindow(Gtk.ApplicationWindow):
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for label, handler, css in (
             ("Сохранить", self._on_profile_save, "suggested-action"),
-            ("Импорт ссылки", self._on_profile_import, None),
+            ("Добавить…", self._on_profile_import, None),
             ("Экспорт ссылки", self._on_profile_export, None),
         ):
             b = Gtk.Button(label=label)
@@ -1021,8 +1033,9 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         dlg = Gtk.Dialog(title="Удалить неактивные ключи",
                          transient_for=self, flags=Gtk.DialogFlags.MODAL)
-        dlg.add_buttons(Gtk.ButtonsType.CANCEL, "Отмена",
-                        Gtk.ResponseType.OK, "Удалить")
+        # add_buttons принимает пары «текст, id» — иначе TypeError.
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL,
+                        "Удалить", Gtk.ResponseType.OK)
         box = dlg.get_content_area()
         box.set_spacing(8)
         box.set_border_width(10)
@@ -1102,36 +1115,92 @@ class MainWindow(Gtk.ApplicationWindow):
         self._append_log(f"[GUI] Профиль «{p.name}» сохранён")
 
     def _on_profile_import(self, *_args) -> None:
-        dlg = Gtk.Dialog(title="Импорт профиля", transient_for=self,
+        """Диалог «Добавить подключение»: вставка ключей, файл, живой счётчик.
+
+        Открывается кнопкой «Добавить подключение…» (список ключей) и
+        кнопкой «Добавить…» в форме. Пока пользователь печатает, внизу
+        видно, сколько ключей уже распознано.
+        """
+        dlg = Gtk.Dialog(title="Добавить подключение", transient_for=self,
                          flags=Gtk.DialogFlags.MODAL)
-        dlg.add_buttons(Gtk.ButtonsType.CANCEL, "Отмена",
-                        Gtk.ResponseType.OK, "Импорт")
+        # add_buttons принимает пары «текст, id» — иначе TypeError.
+        dlg.add_buttons("Из файла…", Gtk.ResponseType.APPLY,
+                        "Отмена", Gtk.ResponseType.CANCEL,
+                        "Добавить", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        # «Добавить» — основное действие, подсвечиваем акцентом.
+        ok_btn = dlg.get_widget_for_response(Gtk.ResponseType.OK)
+        if ok_btn is not None:
+            ok_btn.get_style_context().add_class("suggested-action")
         box = dlg.get_content_area()
         box.set_spacing(8)
         box.set_border_width(10)
-        label = Gtk.Label(
-            label="Вставьте одну или несколько ссылок — с новой строки или "
-                  "через пробел:\n"
-                  "  • ключ из бота  wdtt://connect?v=1&host=…\n"
-                  "  • короткий ключ  wdtt://host:56000:56001:9000:пароль:хеш\n"
-                  "  • звонок VK  https://vk.com/call/join/…\n"
-                  "  • полный ключ  qwdtt://config?peer=…&pass=…&hashes=…",
-            xalign=0)
-        label.set_line_wrap(True)
+
+        hint = Gtk.Label(xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_markup(
+            "<small>Одна ссылка — один ключ. Подходит целое сообщение бота, "
+            "несколько ключей сразу (пробел, перенос или <tt>;</tt>), "
+            "ссылка на звонок VK либо голый хеш.</small>")
+        box.pack_start(hint, False, False, 0)
+
         view = Gtk.TextView()
         view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         view.set_monospace(True)
+        view.get_style_context().add_class("text-field")
         scr = Gtk.ScrolledWindow()
         scr.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scr.set_size_request(560, 160)
+        scr.set_size_request(560, 180)
         scr.add(view)
-        box.pack_start(label, False, False, 0)
         box.pack_start(scr, False, False, 0)
-        box.show_all()
-        resp = dlg.run()
+
+        preview = Gtk.Label(xalign=0)
+        preview.set_line_wrap(True)
+        box.pack_start(preview, False, False, 0)
+
         buf = view.get_buffer()
-        start, end = buf.get_bounds()
-        text = buf.get_text(start, end, True)
+
+        def buf_text() -> str:
+            start, end = buf.get_bounds()
+            return buf.get_text(start, end, True)
+
+        def update_preview(*_a) -> None:
+            """Живой счётчик: сколько ключей получится добавить."""
+            text = buf_text()
+            if not text.strip():
+                preview.set_markup(
+                    "<small>Вставьте ключ — здесь сразу будет видно, "
+                    "сколько подключений распознано.</small>")
+                return
+            profiles, errors = parse_links(text, self.store.active)
+            if not profiles:
+                msg = errors[0] if errors else "не разобрано"
+                preview.set_markup(
+                    f'<span foreground="#ff6b81"><small>'
+                    f"{GLib.markup_escape_text(msg)}</small></span>")
+                return
+            names = ", ".join(f"«{p.name}»" for p in profiles[:3])
+            if len(profiles) > 3:
+                names += f" и ещё {len(profiles) - 3}"
+            tail = ""
+            if errors:
+                tail = (f' · <span foreground="#ffb454"><small>не разобрано: '
+                        f"{len(errors)}</small></span>")
+            preview.set_markup(
+                f'<span foreground="#3ddc97"><small>Распознано: '
+                f"{len(profiles)}</small></span> — "
+                f"{GLib.markup_escape_text(names)}{tail}")
+
+        buf.connect("changed", update_preview)
+        update_preview()
+
+        dlg.show_all()
+        while True:
+            resp = dlg.run()
+            if resp != Gtk.ResponseType.APPLY:
+                break
+            self._load_keys_file(view)   # «Из файла…» — и снова к вставке
+        text = buf_text()
         dlg.destroy()
         if resp != Gtk.ResponseType.OK:
             return
@@ -1142,13 +1211,41 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         added = self._adopt_profiles(profiles)
         for p in profiles:
-            self._append_log(f"[GUI] Импортирован профиль «{p.name}»")
+            self._append_log(f"[GUI] Добавлен подключение «{p.name}»")
         if errors:
             for e in errors[:5]:
                 self._append_log(f"[GUI] пропущено: {e}")
-        _info_dialog(self, "Импорт",
-                     f"Добавлено профилей: {added}"
-                     + (f"\nПропущено ссылок: {len(errors)}" if errors else ""))
+        _info_dialog(
+            self, "Добавлено",
+            f"Новых подключений: {added} из {len(profiles)} распознанных"
+            + (f"\nНе разобрано ссылок: {len(errors)}" if errors else ""))
+
+    def _load_keys_file(self, view: Gtk.TextView) -> None:
+        """Прочитать файл с ключами (.txt) в поле вставки диалога."""
+        fc = Gtk.FileChooserDialog(title="Файл с ключами", parent=self,
+                                   action=Gtk.FileChooserAction.OPEN)
+        fc.add_buttons("Отмена", Gtk.ResponseType.CANCEL,
+                       "Открыть", Gtk.ResponseType.OK)
+        for name, pattern in (("Текстовые файлы (*.txt, *.md)", "*.txt"),
+                              ("Markdown (*.md)", "*.md")):
+            filt = Gtk.FileFilter()
+            filt.set_name(name)
+            filt.add_pattern(pattern)
+            fc.add_filter(filt)
+        any_filt = Gtk.FileFilter()
+        any_filt.set_name("Любой файл")
+        fc.add_filter(any_filt)
+        if fc.run() == Gtk.ResponseType.OK:
+            path = fc.get_filename()
+            try:
+                data = Path(path).read_text(encoding="utf-8",
+                                            errors="replace")
+            except OSError as exc:
+                _error_dialog(self, "Не прочитать файл", str(exc))
+            else:
+                # Ограничение на случай случайного выбора большого файла.
+                view.get_buffer().set_text(data[:500_000])
+        fc.destroy()
 
     def _adopt_profile(self, profile: Profile) -> Profile:
         """Добавить один профиль (обёртка над пачкой, см. _adopt_profiles)."""

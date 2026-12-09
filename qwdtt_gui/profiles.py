@@ -295,6 +295,18 @@ def _port_ok(raw: str) -> int | None:
     return port if 0 < port < 65536 else None
 
 
+# Синонимы параметров в wdtt://connect: боты и скрипты шлют ключи с
+# разными именами (port вместо dtls, pass вместо password и т.п.).
+_WDTT_ALIASES: dict[str, tuple[str, ...]] = {
+    "host": ("host", "server", "address", "addr", "ip"),
+    "dtls": ("dtls", "port", "dtls_port"),
+    "password": ("password", "pass", "pwd"),
+    "hashes": ("hashes", "hash", "vk", "vk_hashes", "vkHashes"),
+    "local": ("local", "listen", "local_port", "listen_port"),
+    "name": ("name", "title", "nick"),
+}
+
+
 def _parse_wdtt_connect(s: str) -> Profile | None:
     """wdtt://connect?v=1&host=…&dtls=…&password=…&hashes=…&name=…"""
     parsed = urlparse(s)
@@ -303,8 +315,13 @@ def _parse_wdtt_connect(s: str) -> Profile | None:
     q = parse_qs(parsed.query, keep_blank_values=True)
 
     def one(key: str) -> str:
-        vals = q.get(key)
-        return (vals[0] if vals else "").strip()
+        # Ищем и каноничное имя, и все синонимы из _WDTT_ALIASES.
+        names = _WDTT_ALIASES.get(key, (key,))
+        for name in names:
+            vals = q.get(name)
+            if vals:
+                return vals[0].strip()
+        return ""
 
     host = one("host")
     dtls = _port_ok(one("dtls"))
@@ -385,7 +402,8 @@ LINK_HELP = (
     "  • ключ из бота — wdtt://connect?v=1&host=…&dtls=…&password=…&hashes=…\n"
     "  • короткий ключ — wdtt://host:56000:56001:9000:пароль:хеш\n"
     "  • полный ключ — qwdtt://config?peer=…&pass=…&hashes=…\n"
-    "Несколько ссылок можно вставить сразу — через пробел или с новой строки."
+    "Можно вставить целое сообщение бота — ссылка найдётся внутри текста.\n"
+    "Несколько ссылок сразу — через пробел, перенос строки или `;`."
 )
 
 
@@ -416,20 +434,61 @@ def extract_vk_hash(text: str) -> str:
     return ""
 
 
-# Ссылки в одном вставке отделены пробелом/переносом либо запятой —
+# Ссылки в одном вставке отделены пробелом/переносом, `;` или `|` —
 # но запятая внутри ссылки (список хешей `hashes=a,b,c`) ссылку не рвёт.
-_LINK_SEP = re.compile(r"\s+|,(?=(?:q?wdtt|https?)://)", re.I)
+_LINK_SEP = re.compile(r"[\s;|]+|,(?=(?:q?wdtt|https?)://)", re.I)
+
+# Ссылка «внутри» чужого текста: ключ из бота часто приходит с пояснениями
+# («Ваш ключ: …», обратные кавычки, маркдаун). Ищем саму ссылку.
+_LINK_IN_TEXT_RE = re.compile(
+    r"(?:q?wdtt://[^\s'\"`«»<>()\[\]{}]+"
+    r"|https?://(?:www\.|m\.)?vk\.(?:com|ru)/call/join/[A-Za-z0-9_\-]+)",
+    re.I)
+
+# Хвостовые знаки препинания, которые цепляются к ссылке в предложении.
+_LINK_TRAIL = ".,;!?…\"'«»"
+
+
+def extract_links(text: str) -> list[str]:
+    """Найти ссылки профилей внутри произвольного текста.
+
+    Понимает сообщение бота с пояснениями, список ключей в маркдауне и
+    просто строку с ключом посередине. Голые хеши ищем только целыми
+    токенами — иначе любое слово из букв похоже на хеш.
+    """
+    out: list[str] = []
+    for m in _LINK_IN_TEXT_RE.finditer(text or ""):
+        tok = m.group(0).rstrip(_LINK_TRAIL)
+        if tok and tok not in out:
+            out.append(tok)
+    if out:
+        return out
+    # Схем нет — пробуем голые хеши целыми словами.
+    for tok in re.split(r"[\s,;|]+", (text or "").strip()):
+        tok = tok.strip(_LINK_TRAIL)
+        if _BARE_HASH_RE.match(tok) and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _looks_like_link(tok: str) -> bool:
+    """Похож ли токен на ссылку (а не на слово из сообщения бота)."""
+    low = tok.lower()
+    return ("://" in tok or low.startswith("qwdtt:")
+            or bool(_VK_CALL_RE.match(tok)) or bool(_BARE_HASH_RE.match(tok)))
 
 
 def split_links(text: str) -> list[str]:
     """Разбить вставленный текст на отдельные ссылки.
 
-    Несколько ключей из бота обычно идут с новой строки или через пробел.
-    Запятые внутри токена (список хешей) не разрываем.
+    Несколько ключей из бота обычно идут с новой строки, через пробел
+    или через `;`. Запятые внутри токена (список хешей) не разрываем.
     """
     out: list[str] = []
     for tok in _LINK_SEP.split((text or "").strip()):
-        tok = tok.strip().strip(",")
+        # Обратные кавычки и кавычки из сообщений бота/маркдауна.
+        tok = tok.strip().strip(",").strip("`\"'«»").rstrip(_LINK_TRAIL)
+        tok = tok.strip("`\"'«»,").strip()
         if tok and tok not in out:
             out.append(tok)
     return out
@@ -440,17 +499,31 @@ def parse_links(text: str, base: Profile | None = None
     """Разобрать одну или несколько ссылок. Возвращает (профили, ошибки).
 
     Плохо разобранные ссылки не блокируют остальные: они просто попадают
-    в список ошибок, а валидные профили возвращаются.
+    в список ошибок, а валидные профили возвращаются. Слова из чужого
+    текста (сообщение бота с пояснениями) ошибками не считаются — если
+    внутри получилось найти ссылки, разбираются они.
     """
     tokens = split_links(text)
     if not tokens:
         return [], ["Пустая ссылка."]
+    # Токен-фраза («Ваш ключ:») может прятать ссылку внутри себя.
+    expanded: list[str] = []
+    for tok in tokens:
+        if _looks_like_link(tok):
+            expanded.append(tok)
+            continue
+        expanded.extend(extract_links(tok) or [tok])
+
     profiles: list[Profile] = []
     errors: list[str] = []
+    skipped_words = 0
     seen_peers: set[tuple[str, str]] = set()
-    for tok in tokens:
+    for tok in expanded:
         p, err = parse_any_link(tok, base)
         if p is None:
+            if not _looks_like_link(tok):
+                skipped_words += 1     # слово из сообщения, а не ссылка
+                continue
             errors.append(err.splitlines()[0] if err else "ссылка не разобрана")
             continue
         key = (p.peer, p.password)
@@ -458,6 +531,9 @@ def parse_links(text: str, base: Profile | None = None
             continue            # одинаковый ключ дважды в одном вставке
         seen_peers.add(key)
         profiles.append(p)
+    if not profiles and not errors and skipped_words:
+        # Во вставке не было ни одной ссылки — подсказываем как надо.
+        errors.append(LINK_HELP.splitlines()[0])
     return profiles, errors
 
 

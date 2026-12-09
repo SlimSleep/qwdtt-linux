@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from qwdtt_gui.profiles import (  # noqa: E402
     LINK_HELP, Profile, default_profile, derived_profile, extract_vk_hash,
-    parse_any_link, parse_hashes, parse_link, parse_links, parse_wdtt_link,
-    split_links, strip_vk_hash,
+    extract_links, parse_any_link, parse_hashes, parse_link, parse_links,
+    parse_wdtt_link, split_links, strip_vk_hash,
 )
 
 # Выдуманные хеши той же формы (base64url, 43 символа) — реальные хеши
@@ -171,6 +171,52 @@ def main() -> int:
     # ── несколько голых хешей через запятую ───────────────────────────────
     check("несколько голых хешей",
           parse_any_link(f"{HASH},{HASH2}", base)[0].hash_list() == [HASH, HASH2])
+
+    # ── 1.01: новые подключения ────────────────────────────────────────────
+    key = ("wdtt://connect?v=1&host=de.example.ru&dtls=56000&wg=56001"
+           f"&local=9000&password=secret&hashes={HASH}%2C{HASH2}"
+           "&name=%40urumanshunvpn2")
+    key2 = key.replace("de.example.ru", "other.example.ru").replace(HASH, HASH2)
+
+    # Целое сообщение бота с пояснениями и обратными кавычками.
+    msg = (f"Здравствуйте! Ваш ключ готов:\n`{key}`\n"
+           f"Сохраните его.\nЕщё один: {key2}")
+    ps, es = parse_links(msg, base)
+    check("сообщение бота: 2 ключа", len(ps) == 2 and not es,
+          f"{len(ps)} {es}")
+    check("extract_links находит обе ссылки", len(extract_links(msg)) == 2)
+
+    # Синонимы параметров (port/pass/vk/listen/title).
+    alt = (f"wdtt://connect?server=node.example.ru&port=56000&pass=pw"
+           f"&vk={HASH}&listen=9000&title=Альт")
+    pa, _ = parse_any_link(alt, base)
+    check("синонимы параметров", pa is not None
+          and pa.peer == "node.example.ru:56000" and pa.password == "pw"
+          and pa.name == "Альт" and pa.listen_port == 9000, str(pa))
+
+    # Разделители ; и | между ключами.
+    ps, es = parse_links(f"{key};{key2}|{HASH}", base)
+    check("разделители ; и |", len(ps) == 3 and not es, f"{len(ps)} {es}")
+
+    # Хвостовая пунктуация и заглавная схема.
+    check("точка в конце ссылки",
+          parse_any_link(key + ".", base)[0] is not None)
+    check("заглавная схема WDTT://",
+          parse_any_link("WDTT://" + key[len("wdtt://"):], base)[0]
+          is not None)
+
+    # Только слова из чужого текста — одна понятная ошибка, а не N слов.
+    ps, es = parse_links("просто слова без единой ссылки", base)
+    check("слова без ссылок -> подсказка", not ps and len(es) == 1, str(es))
+    check("подсказка про сообщение бота", "сообщение бота" in LINK_HELP)
+
+    # Старые формы не сломаны.
+    check("старый wdtt:// по-прежнему работает",
+          parse_wdtt_link(f"wdtt://h.example.ru:56000:56001:9000:pw:{HASH}")
+          is not None)
+    check("qwdtt://config по-прежнему работает",
+          parse_link(f"qwdtt://config?peer=h.ru:1&pass=p&hashes={HASH}")
+          is not None)
 
     # ── last_used ─────────────────────────────────────────────────────────
     check("last_used по умолчанию 0", base.last_used == 0.0)
