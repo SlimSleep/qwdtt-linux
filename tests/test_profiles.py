@@ -11,9 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from qwdtt_gui.profiles import (  # noqa: E402
-    LINK_HELP, Profile, ProfileStore, default_profile, derived_profile,
-    extract_vk_hash, extract_links, parse_any_link, parse_hashes, parse_link,
-    parse_links, parse_wdtt_link, split_links, strip_vk_hash,
+    LINK_HELP, Profile, ProfileStore, build_link, default_profile,
+    derived_profile, extract_vk_hash, extract_links, parse_any_link,
+    parse_hashes, parse_link, parse_links, parse_wdtt_link, split_links,
+    strip_vk_hash,
 )
 
 # Выдуманные хеши той же формы (base64url, 43 символа) — реальные хеши
@@ -268,6 +269,36 @@ def main() -> int:
     check("не наследует хеши", d.hashes == "")
     check("не наследует id", d.id != base.id)
     check("derived без base", derived_profile(None, "X").peer == "")
+
+    # ── автозвонок ────────────────────────────────────────────────────────
+    auto = Profile(name="auto", peer="h:1", password="pw", auto_call=True,
+                   auto_call_hash=HASH, auto_call_id="call-id")
+    auto2 = Profile.from_dict(auto.to_dict())
+    check("auto_call сохраняется", auto2.auto_call is True)
+    check("auto_call_hash сохраняется", auto2.auto_call_hash == HASH)
+    check("auto_call_id сохраняется", auto2.auto_call_id == "call-id")
+    check("auto_call по умолчанию выключен", default_profile().auto_call is False)
+    check("derived наследует auto_call",
+          derived_profile(auto, "Ещё").auto_call is True)
+    check("derived не наследует auto_call_hash",
+          derived_profile(auto, "Ещё").auto_call_hash == "")
+    base_auto = Profile(name="auto-base", peer="h:1", password="pw",
+                        auto_call=True)
+    imp, _ = parse_any_link(
+        f"qwdtt://config?peer=h:2&pass=p&hashes={HASH}", base_auto)
+    check("импорт с хешем выключает auto_call",
+          imp is not None and imp.auto_call is False)
+    bare, _ = parse_any_link(f"vk.com/call/join/{HASH}", base_auto)
+    check("импорт ссылки VK выключает auto_call",
+          bare is not None and bare.auto_call is False)
+    auto_link = build_link(auto)
+    check("экспорт auto_call содержит auto=1", "auto=1" in auto_link, auto_link)
+    auto_imp, auto_err = parse_any_link(auto_link, base)
+    check("импорт auto=1 разобран", auto_imp is not None, auto_err)
+    check("импорт auto=1 включает auto_call",
+          auto_imp is not None and auto_imp.auto_call is True)
+    check("импорт auto=1 без хешей",
+          auto_imp is not None and auto_imp.hash_list() == [])
 
     # ── не сломали старое ─────────────────────────────────────────────────
     check("strip_vk_hash", strip_vk_hash(f"https://vk.com/call/join/{HASH}?x=1") == HASH)

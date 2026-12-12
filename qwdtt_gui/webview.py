@@ -73,6 +73,15 @@ CAPTCHA_INTERCEPTOR = """
 """.strip()
 
 START_URL = "https://vk.com/"
+VK_CALLS_URL = "https://vk.ru/calls"
+
+# WebKitGTK по умолчанию представляется Safari, и VK Calls отвечает
+# «браузер устарел». Для VK это обычный Chrome — тот же UA использует
+# wdtt-client (Chrome 146).
+BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+)
 
 # Свой срок у кук из vk-session.json не сохраняется (там только имя=значение) —
 # ставим большой, чтобы WebKit положил их в постоянную БД, а не в сессионную.
@@ -186,11 +195,19 @@ class VkTab(Gtk.Box):
             w.set_relief(Gtk.ReliefStyle.NONE)
             nav.pack_start(w, False, False, 0)
         self.btn_home.connect("clicked", lambda *_: self.webview.load_uri(START_URL))
+        self.btn_calls = Gtk.Button(label="VK Calls")
+        self.btn_calls.set_tooltip_text(
+            "Открыть страницу звонков VK — здесь можно создать ссылку "
+            "на новый звонок")
+        self.btn_calls.set_relief(Gtk.ReliefStyle.NONE)
+        self.btn_calls.connect(
+            "clicked", lambda *_: self.webview.load_uri(VK_CALLS_URL))
         self.entry_url = Gtk.Entry()
         self.entry_url.set_hexpand(True)
         self.entry_url.set_placeholder_text("https://vk.com/")
         self.entry_url.connect("activate", self._on_url_activate)
         toolbar.pack_start(nav, False, False, 0)
+        toolbar.pack_start(self.btn_calls, False, False, 0)
         toolbar.pack_start(self.entry_url, True, True, 0)
         self.pack_start(toolbar, False, False, 0)
 
@@ -218,6 +235,12 @@ class VkTab(Gtk.Box):
         self.webview = WebKit2.WebView(user_content_manager=self.ucm)
         settings = self.webview.get_settings()
         settings.set_enable_developer_extras(True)
+        # Подмена UA обязательна: иначе VK Calls считает WebKitGTK старым
+        # Safari и не даёт создать звонок.
+        try:
+            settings.set_user_agent(BROWSER_UA)
+        except (AttributeError, TypeError):
+            pass
         self.webview.set_hexpand(True)
         self.webview.set_vexpand(True)
 

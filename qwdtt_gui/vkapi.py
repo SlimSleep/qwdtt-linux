@@ -241,6 +241,45 @@ class VkJoiner:
         base = api_base_url if (api_base_url or "").startswith("https://") and trusted else DEFAULT_OK_BASE
         return base.rstrip("/") + "/fb.do"
 
+    # ── Создание/завершение звонка аккаунта ─────────────────────────────────
+
+    def start_call(self) -> tuple[str, str, str]:
+        """Создать новый звонок VK от имени аккаунта.
+
+        Возвращает (hash, call_id, join_link). Токен `web_token` уже имеет
+        права приложения VK Calls, поэтому отдельный OAuth не нужен.
+        """
+        token = self.web_token()
+        payload = self._post_form(
+            f"https://api.vk.ru/method/calls.start?v={API_VERSION}",
+            {"access_token": token},
+        )
+        self._api_error(payload, "calls.start")
+        resp = payload.get("response") or {}
+        link = str(resp.get("join_link") or "").strip()
+        call_id = str(resp.get("call_id") or "").strip()
+        if not link or not call_id:
+            raise VkAuthError("calls.start: VK не вернул join_link/call_id")
+        # Импорт внутри метода: profiles не должен зависеть от vkapi.
+        from .profiles import extract_vk_hash
+
+        h = extract_vk_hash(link)
+        if not h:
+            raise VkAuthError("calls.start: не удалось разобрать join_link")
+        return h, call_id, link
+
+    def finish_call(self, call_id: str) -> None:
+        """Завершить звонок, созданный нами (чужие ссылки не трогаем)."""
+        call_id = (call_id or "").strip()
+        if not call_id:
+            return
+        token = self.web_token()
+        payload = self._post_form(
+            f"https://api.vk.ru/method/calls.forceFinish?v={API_VERSION}",
+            {"access_token": token, "call_id": call_id},
+        )
+        self._api_error(payload, "calls.forceFinish")
+
     # ── 3–4. Вход в звонок OK ───────────────────────────────────────────────
 
     def join(self, h: str, device_id: str) -> dict:
@@ -316,6 +355,15 @@ class VkJoiner:
     def invalidate(self, h: str) -> None:
         with self._lock:
             self._creds.pop(h, None)
+
+    def reset_auth(self) -> None:
+        """Сбросить токен и креды: сессия VK сменилась (другой аккаунт)."""
+        with self._token_lock:
+            self._access_token = ""
+            self._access_token_at = 0.0
+        with self._lock:
+            self._creds.clear()
+        self.last_fetch_ms.clear()
 
     def status_lines(self) -> list[str]:
         """«4IGx… 18:32:10 (+240 с)» для каждого хеша с живыми creds."""

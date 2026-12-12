@@ -64,6 +64,11 @@ class Profile:
     peer: str = ""
     password: str = ""
     hashes: str = ""
+    # Автоматический звонок: GUI сам создаёт комнату VK через calls.start.
+    # auto_call_hash/id переживают перезапуск, чтобы не плодить звонки.
+    auto_call: bool = False
+    auto_call_hash: str = ""
+    auto_call_id: str = ""
     workers: int = 18
     listen_port: int = 9000
     mode: str = "vpn"                      # vpn | socks
@@ -118,6 +123,12 @@ class Profile:
                 # JSON может дать целое — принимаем оба числовых типа.
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     values[key] = float(value)
+                continue
+            if isinstance(default, bool):
+                # bool — подкласс int, поэтому общая проверка ниже его
+                # отбрасывала бы (а флаг auto_call должен сохраняться).
+                if isinstance(value, bool):
+                    values[key] = value
                 continue
             if (isinstance(value, type(default))
                     and not isinstance(value, bool)):
@@ -247,6 +258,8 @@ def build_link(profile: Profile) -> str:
     ]
     if profile.diag_key:
         params.append(("dk", profile.diag_key))
+    if profile.auto_call:
+        params.append(("auto", "1"))
     query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params)
     return f"qwdtt://config?{query}"
 
@@ -284,6 +297,7 @@ def parse_link(text: str) -> Profile | None:
             workers=workers,
             listen_port=port,
             diag_key=one("dk"),
+            auto_call=one("auto").lower() in ("1", "true", "yes", "on"),
         )
         # Что ссылка дала явно — это нельзя затирать наследованием от base.
         # Значения по умолчанию (9 воркеров, 9000) явными не считаются:
@@ -301,6 +315,8 @@ def parse_link(text: str) -> Profile | None:
             given.add("workers")
         if one("dk"):
             given.add("diag_key")
+        if one("auto"):
+            given.add("auto_call")
         p._from_link = given  # type: ignore[attr-defined]
         return p
     except (ValueError, TypeError):
@@ -458,6 +474,7 @@ _BARE_HASH_RE = re.compile(r"^[A-Za-z0-9_\-]{16,}$")
 _INHERIT_FIELDS = (
     "peer", "password", "workers", "listen_port", "mode", "socks_addr",
     "account_per_hash", "obfs", "go_dns", "turn_port", "turn_transport",
+    "auto_call",
 )
 
 LINK_HELP = (
@@ -644,6 +661,10 @@ def parse_any_link(text: str, base: Profile | None = None
                 if f in given:
                     continue
                 setattr(link, f, getattr(base, f))
+        if link.hash_list():
+            # В ключе есть готовый звонок — автозвонок не нужен и только
+            # запутает: явные хеши имеют приоритет.
+            link.auto_call = False
         return link, ""
 
     h = extract_vk_hash(s)
@@ -654,4 +675,5 @@ def parse_any_link(text: str, base: Profile | None = None
 
     p = derived_profile(base, f"VK {h[:8]}")
     p.hashes = h
+    p.auto_call = False
     return p, ""

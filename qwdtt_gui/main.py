@@ -298,7 +298,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _build_ui(self) -> None:
         header = Gtk.HeaderBar()
-        header.set_show_close_button(True)
+        # Кнопки окна рисуем сами: в тёмной теме системные titlebutton
+        # иногда оказываются тёмными на тёмном фоне и почти не видны.
+        header.set_show_close_button(False)
         header.set_title("qWDTT")
         header.set_subtitle("VPN через TURN-звонки VK")
         # Состояние подключения видно с любой вкладки. Фон рисует контейнер
@@ -311,8 +313,26 @@ class MainWindow(Gtk.ApplicationWindow):
         self.pill_state.set_margin_start(2)
         self.pill_state.set_margin_end(2)
         self.pill_box.pack_start(self.pill_state, False, False, 0)
-        header.pack_end(self.pill_box)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        controls.get_style_context().add_class("window-controls")
+        self.btn_min = self._make_window_button(
+            "window-minimize-symbolic", "–", "Свернуть", self.iconify)
+        self.btn_max = self._make_window_button(
+            "window-maximize-symbolic", "□", "Развернуть",
+            self._toggle_maximized)
+        self.btn_close = self._make_window_button(
+            "window-close-symbolic", "×", "Закрыть", self.close)
+        self.btn_close.get_style_context().add_class("close")
+        for btn in (self.btn_min, self.btn_max, self.btn_close):
+            controls.pack_start(btn, False, False, 0)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        right.pack_start(self.pill_box, False, False, 0)
+        right.pack_end(controls, False, False, 0)
+        header.pack_end(right)
         self.set_titlebar(header)
+        self.connect("window-state-event", self._on_window_state_event)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.add(outer)
@@ -354,6 +374,48 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.pack_end(bar, False, False, 0)
 
         self.connect("delete-event", self._on_delete_event)
+
+    @staticmethod
+    def _make_window_button(icon_name: str, fallback: str, tooltip: str,
+                            callback) -> Gtk.Button:
+        """Кнопка окна с явной иконкой; если её нет в теме — символ текстом."""
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_focus_on_click(False)
+        btn.set_tooltip_text(tooltip)
+        btn.connect("clicked", lambda *_: callback())
+        MainWindow._set_window_button_icon(btn, icon_name, fallback)
+        return btn
+
+    @staticmethod
+    def _set_window_button_icon(btn: Gtk.Button, icon_name: str,
+                                fallback: str) -> None:
+        for child in btn.get_children():
+            btn.remove(child)
+        theme = Gtk.IconTheme.get_default()
+        if theme is not None and theme.has_icon(icon_name):
+            btn.add(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON))
+        else:
+            btn.add(Gtk.Label(label=fallback))
+        btn.show_all()
+
+    def _toggle_maximized(self) -> None:
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _on_window_state_event(self, _widget, event) -> bool:
+        if event.changed_mask & Gdk.WindowState.MAXIMIZED:
+            if event.new_window_state & Gdk.WindowState.MAXIMIZED:
+                self._set_window_button_icon(self.btn_max,
+                                             "window-restore-symbolic", "▣")
+                self.btn_max.set_tooltip_text("Восстановить")
+            else:
+                self._set_window_button_icon(self.btn_max,
+                                             "window-maximize-symbolic", "□")
+                self.btn_max.set_tooltip_text("Развернуть")
+        return False
 
     def _build_connect_page(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -587,10 +649,18 @@ class MainWindow(Gtk.ApplicationWindow):
         hash_scr.add(self.view_hashes)
         row(3, "Хеши VK-звонков:", hash_scr)
 
+        self.chk_auto_call = Gtk.CheckButton(
+            label="Создавать звонок VK автоматически (хеши не нужны)")
+        self.chk_auto_call.set_tooltip_text(
+            "GUI сам создаст звонок через аккаунт VK и будет использовать его "
+            "для TURN-кредов. Нужен вход во вкладке VK.")
+        self.chk_auto_call.connect("toggled", self._on_auto_call_toggled)
+        row(4, "", self.chk_auto_call)
+
         advanced = Gtk.Grid()
         advanced.set_column_spacing(10)
         advanced.set_row_spacing(6)
-        row(4, "Дополнительно:", advanced)
+        row(5, "Дополнительно:", advanced)
 
         self.spin_workers = Gtk.SpinButton.new_with_range(1, 64, 1)
         advanced.attach(_dim(Gtk.Label(label="Потоков:", xalign=0)), 0, 0, 1, 1)
@@ -956,6 +1026,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self.entry_peer.set_text(p.peer)
             self.entry_password.set_text(p.password)
             self.view_hashes.get_buffer().set_text(p.hashes)
+            self.chk_auto_call.set_active(p.auto_call)
+            self.view_hashes.set_sensitive(not p.auto_call)
             self.spin_workers.set_value(p.workers)
             self.spin_per_hash.set_value(p.account_per_hash)
             self.spin_port.set_value(p.listen_port)
@@ -978,6 +1050,7 @@ class MainWindow(Gtk.ApplicationWindow):
         p.password = self.entry_password.get_text()
         buf = self.view_hashes.get_buffer()
         p.hashes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        p.auto_call = self.chk_auto_call.get_active()
         p.workers = int(self.spin_workers.get_value())
         p.account_per_hash = int(self.spin_per_hash.get_value())
         p.listen_port = int(self.spin_port.get_value())
@@ -1004,6 +1077,12 @@ class MainWindow(Gtk.ApplicationWindow):
         p.mode = "socks" if self.radio_socks.get_active() else "vpn"
         self.store.save()
 
+    def _on_auto_call_toggled(self, _chk: Gtk.CheckButton) -> None:
+        """Автозвонок заменяет хеши — поле ввода приглушаем, не стирая."""
+        if self._form_loading:
+            return
+        self.view_hashes.set_sensitive(not self.chk_auto_call.get_active())
+
     # ── Кнопки профилей ─────────────────────────────────────────────────────
 
     def _on_profile_new(self, *_args) -> None:
@@ -1028,7 +1107,17 @@ class MainWindow(Gtk.ApplicationWindow):
         dlg.destroy()
         if resp != Gtk.ResponseType.YES:
             return
+        if self._profile is p and self.client.is_running:
+            # Иначе forceFinish оборвёт TURN-креды живого подключения.
+            _error_dialog(self, "Профиль подключён",
+                          "Сначала отключитесь, затем удаляйте профиль.")
+            return
+        call_id = p.auto_call_id
+        call_hash = p.auto_call_hash
+        p.auto_call_id = ""
+        p.auto_call_hash = ""
         self.store.remove(p.id)
+        self._finish_call_async(call_id, p.name, call_hash)
         self._refresh_profile_combo()
         self._refresh_listbox()
         self._load_active_profile_to_form()
@@ -1072,8 +1161,11 @@ class MainWindow(Gtk.ApplicationWindow):
 
         def candidates() -> list[Profile]:
             lim = cutoff()
+            connected = (self._profile.id
+                         if self.client.is_running and self._profile else "")
             return [p for p in self.store.profiles
-                    if p.id != self.store.active_id and p.last_used < lim]
+                    if p.id not in (self.store.active_id, connected)
+                    and p.last_used < lim]
 
         def update_preview(*_a) -> bool:
             victims = candidates()
@@ -1104,22 +1196,73 @@ class MainWindow(Gtk.ApplicationWindow):
         if not ok:
             return
         for p in victims:
+            call_id = p.auto_call_id
+            call_hash = p.auto_call_hash
+            p.auto_call_id = ""
+            p.auto_call_hash = ""
             self.store.remove(p.id)
+            self._finish_call_async(call_id, p.name, call_hash)
         self._refresh_profile_combo()
         self._refresh_listbox()
         self._load_active_profile_to_form()
         self._append_log(f"[GUI] Удалено неактивных ключей: {len(victims)}")
 
+    def _finish_call_async(self, call_id: str, name: str = "",
+                           call_hash: str = "") -> None:
+        """Завершить автозвонок в фоне: сеть не должна блокировать GTK."""
+        call_id = (call_id or "").strip()
+        if not call_id:
+            return
+
+        def work() -> None:
+            try:
+                self.joiner.session = (self.vk_tab.get_session()
+                                       or self.joiner.session)
+                self.joiner.finish_call(call_id)
+                if call_hash:
+                    # Кеш кредов завершённого звонка больше не нужен.
+                    self.joiner.invalidate(call_hash)
+                GLib.idle_add(self._append_log,
+                              f"[GUI] Автозвонок профиля «{name}» завершён")
+            except Exception as exc:  # noqa: BLE001 — профиль уже удалён
+                GLib.idle_add(self._append_log,
+                              f"[GUI] не завершить автозвонок: {exc}")
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _on_profile_save(self, *_args) -> None:
+        base = self.store.active
+        was_auto = base.auto_call if base is not None else False
         p = self._current_profile()
         if p is None:
             return
         if not p.peer:
             _error_dialog(self, "Нет адреса сервера", "Укажите адрес сервера: host:порт.")
             return
+        if (self._profile is p and self.client.is_running
+                and p.auto_call != was_auto):
+            # Переключение режима на живом профиле либо оборвёт звонок,
+            # либо оставит его без учёта до следующего сохранения.
+            p.auto_call = was_auto
+            self._form_loading = True
+            self.chk_auto_call.set_active(was_auto)
+            self.view_hashes.set_sensitive(not was_auto)
+            self._form_loading = False
+            _error_dialog(self, "Профиль подключён",
+                          "Режим звонка нельзя менять во время подключения. "
+                          "Сначала отключитесь.")
+            return
+        call_id = ""
+        call_hash = ""
+        if not p.auto_call and (p.auto_call_hash or p.auto_call_id):
+            call_id = p.auto_call_id
+            call_hash = p.auto_call_hash
+            p.auto_call_id = ""
+            p.auto_call_hash = ""
         self.store.update(p)
         self._refresh_profile_combo()
         self._refresh_listbox()
+        self._finish_call_async(call_id, p.name, call_hash)
         self._append_log(f"[GUI] Профиль «{p.name}» сохранён")
 
     def _on_profile_import(self, *_args) -> None:
@@ -1351,6 +1494,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _on_session_changed(self, _tab, has_session: bool) -> None:
         self.joiner.session = self.vk_tab.get_session()
+        self.joiner.reset_auth()
         if has_session:
             self._append_log("[GUI] Сессия VK сохранена")
         self._update_creds_label()
@@ -1410,9 +1554,15 @@ class MainWindow(Gtk.ApplicationWindow):
         if profile is None:
             _error_dialog(self, "Нет профиля", "Создайте профиль во вкладке «Профили».")
             return
-        if not profile.peer or not profile.password or not profile.hash_list():
+        if not profile.peer or not profile.password:
             _error_dialog(self, "Профиль неполный",
-                          "Нужны адрес сервера, пароль и хотя бы один хеш VK-звонка.")
+                          "Нужны адрес сервера и пароль подключения.")
+            self.notebook.set_current_page(PAGE_PROFILES)
+            return
+        if not profile.hash_list() and not profile.auto_call:
+            _error_dialog(self, "Нет звонка VK",
+                          "Укажите хотя бы один хеш VK-звонка или включите "
+                          "«Создавать звонок VK автоматически».")
             self.notebook.set_current_page(PAGE_PROFILES)
             return
         if not paths.CLIENT_BIN.exists():
@@ -1448,8 +1598,14 @@ class MainWindow(Gtk.ApplicationWindow):
         hashes = profile.hash_list()
         try:
             self.joiner.session = self.vk_tab.get_session() or self.joiner.session
-            creds = fetch_all(self.joiner, hashes,
-                              lambda h: profile.device_id_for(h))
+            if profile.auto_call:
+                h, creds = self._auto_call_creds(profile)
+                hashes = [h]
+                creds_map = {h: creds}
+            else:
+                creds_map = fetch_all(
+                    self.joiner, hashes,
+                    lambda h: profile.device_id_for(h))
         except VkAuthError as exc:
             GLib.idle_add(self._connect_failed, f"VK: {exc}", gen)
             return
@@ -1468,7 +1624,7 @@ class MainWindow(Gtk.ApplicationWindow):
             fd = os.open(creds_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                          0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(VkJoiner.creds_file_payload(creds))
+                fh.write(VkJoiner.creds_file_payload(creds_map))
             creds_file.chmod(0o600)   # старый файл мог иметь чужие права
         except OSError as exc:
             GLib.idle_add(self._connect_failed, f"не записать creds: {exc}", gen)
@@ -1483,6 +1639,59 @@ class MainWindow(Gtk.ApplicationWindow):
 
         argv = self._build_argv(profile, hashes, creds_file)
         GLib.idle_add(self._start_client, argv, run_dir, profile, gen)
+
+    def _auto_call_creds(self, profile: Profile) -> tuple[str, dict]:
+        """TURN-creds для автоматически созданного звонка.
+
+        Старый хеш переиспользуем, пока VK его принимает: так один профиль
+        не плодит звонки при каждом переподключении. Если звонок закрылся —
+        создаём новый через calls.start.
+        """
+        h = (profile.auto_call_hash or "").strip()
+        if h:
+            try:
+                creds = self.joiner.fetch(h, profile.device_id_for(h))
+                GLib.idle_add(self._append_log,
+                              f"[GUI] Автозвонок {h[:8]}…: креды получены")
+                return h, creds
+            except VkAuthError as exc:
+                low = str(exc).lower()
+                if "сеть:" in low or "не json" in low:
+                    raise       # сеть/VK недоступны — новый звонок не поможет
+                GLib.idle_add(self._append_log,
+                              f"[GUI] Автозвонок {h[:8]}… не подошёл "
+                              f"({exc}) — создаю новый")
+
+        GLib.idle_add(self._append_log,
+                      "[GUI] Создаю звонок VK через аккаунт…")
+        h, call_id, _link = self.joiner.start_call()
+        profile.auto_call_hash = h
+        profile.auto_call_id = call_id
+        # Запись профиля — в GTK-потоке: здесь мы в фоновом, а ProfileStore
+        # не рассчитан на одновременный save из двух потоков.
+        GLib.idle_add(self._persist_auto_call, profile.id, h, call_id)
+        GLib.idle_add(self._append_log,
+                      f"[GUI] Звонок VK создан: {h[:8]}… (id {call_id[:8]}…)")
+
+        creds = self.joiner.fetch(h, profile.device_id_for(h))
+        return h, creds
+
+    def _persist_auto_call(self, profile_id: str, h: str,
+                           call_id: str) -> bool:
+        """Сохранить созданный звонок; профиль мог быть удалён за это время."""
+        p = self.store.get(profile_id)
+        if p is None:
+            self._finish_call_async(call_id, "", h)
+            return False
+        if p.auto_call_hash == h and p.auto_call_id == call_id:
+            return False
+        p.auto_call_hash = h
+        p.auto_call_id = call_id
+        try:
+            self.store.save()
+        except OSError as exc:
+            self._append_log(f"[GUI] не сохранить автозвонок: {exc}")
+        return False
 
     @staticmethod
     def _build_argv(profile: Profile, hashes: list[str], creds_file: Path) -> list[str]:

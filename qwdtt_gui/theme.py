@@ -50,6 +50,33 @@ headerbar button:hover {
 }
 headerbar .titlebutton { padding: 2px; }
 
+/* Кнопки окна рисуем сами: системные titlebutton в тёмной теме бывают
+   тёмными на тёмном фоне. Явные размер и цвет — чтобы их было видно. */
+.window-controls button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 5px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #d8d8ea;
+  font-size: 13pt;
+  font-weight: bold;
+}
+.window-controls button:hover {
+  background-color: #35354a;
+  border-color: #474760;
+  color: #ffffff;
+}
+.window-controls button:active { background-color: #2a2a3a; }
+.window-controls button.close:hover {
+  background-color: #d94f63;
+  border-color: #e66b7d;
+  color: #ffffff;
+}
+.window-controls image { color: inherit; }
+
 /* Плашка состояния в заголовке: видна на любой вкладке.
    Фон рисует контейнер (.state-pill), текст наследуется меткой. */
 .state-pill {
