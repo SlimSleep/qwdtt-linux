@@ -62,11 +62,14 @@ curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash
 curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash -s -- --update
 ```
 
-Полное удаление приложения, клиента, ярлыка и пользовательских данных:
+Удаление приложения, клиента, ярлыка и пользовательских данных:
 
 ```bash
 curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash -s -- --uninstall
 ```
+
+Команда удаляет профили, сессию VK, cookies и журналы. Установленные системные
+зависимости (GTK, WebKit и другие пакеты) она не удаляет.
 
 ### Установка вручную
 
