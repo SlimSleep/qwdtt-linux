@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Callable
+from urllib.parse import urlparse
 
 import gi
 
@@ -73,15 +74,71 @@ CAPTCHA_INTERCEPTOR = """
 """.strip()
 
 START_URL = "https://vk.com/"
-VK_CALLS_URL = "https://vk.ru/calls"
 
-# WebKitGTK по умолчанию представляется Safari, и VK Calls отвечает
-# «браузер устарел». Для VK это обычный Chrome — тот же UA использует
-# wdtt-client (Chrome 146).
+# WebKitGTK по умолчанию представляется Safari, и VK может отвечать
+# «браузер устарел». Для обычных страниц VK это лечится современным UA.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
+
+# На Arch и некоторых других сборках WebKitGTK собран без WebRTC:
+# RTCPeerConnection отсутствует, и VK показывает «браузер устарел» уже
+# после проверки возможностей, а не User-Agent. Страница звонков VK
+# в таком WebView работать не может — для VPN её и не используем.
+_VK_CALLS_HOSTS = frozenset({
+    "vk.ru", "www.vk.ru", "m.vk.ru",
+    "vk.com", "www.vk.com", "m.vk.com",
+})
+
+
+def is_vk_calls_url(uri: str) -> bool:
+    """Ссылка на раздел звонков VK, который в WebKit без WebRTC не работает."""
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").rstrip("/").lower()
+    if host == "calls.vk.ru":
+        return True
+    return (host in _VK_CALLS_HOSTS
+            and (path == "/calls" or path.startswith("/calls/")))
+
+
+CALLS_NOTICE_HTML = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Звонки VK в qWDTT</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #1a1a24; color: #e8e8f2;
+         font-family: system-ui, sans-serif; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 48px 28px; }
+  h1 { font-size: 24px; margin: 0 0 14px; }
+  p { line-height: 1.55; color: #c9c9dc; }
+  .card { background: #242433; border: 1px solid #3a3a52;
+          border-radius: 12px; padding: 18px 20px; margin: 24px 0; }
+  b { color: #ffffff; }
+  a { color: #a99cff; }
+  code { background: #14141c; padding: 2px 6px; border-radius: 5px; }
+</style></head><body><div class="wrap">
+<h1>Страница звонков VK в qWDTT не используется</h1>
+<p>В некоторых сборках WebKitGTK (например, на Arch) нет WebRTC, поэтому VK
+считает браузер устаревшим и показывает «браузер устарел». Подмена
+User-Agent этого не обходит: VK проверяет наличие
+<code>RTCPeerConnection</code>.</p>
+<div class="card">
+<p><b>Для VPN это не нужно.</b><br>
+Включите в профиле <b>«Создавать звонок VK автоматически»</b> — приложение
+создаст звонок через API VK и само получит TURN-креды. Страница звонков
+и WebRTC для этого не используются.</p>
+</div>
+<p>Если нужен именно интерфейс звонков VK — откройте его в Chrome или
+Firefox. Для qWDTT используйте автозвонок в профиле.</p>
+<p><a href="https://vk.com/">Вернуться во ВКонтакте</a></p>
+</div></body></html>"""
 
 # Свой срок у кук из vk-session.json не сохраняется (там только имя=значение) —
 # ставим большой, чтобы WebKit положил их в постоянную БД, а не в сессионную.
@@ -195,19 +252,11 @@ class VkTab(Gtk.Box):
             w.set_relief(Gtk.ReliefStyle.NONE)
             nav.pack_start(w, False, False, 0)
         self.btn_home.connect("clicked", lambda *_: self.webview.load_uri(START_URL))
-        self.btn_calls = Gtk.Button(label="VK Calls")
-        self.btn_calls.set_tooltip_text(
-            "Открыть страницу звонков VK — здесь можно создать ссылку "
-            "на новый звонок")
-        self.btn_calls.set_relief(Gtk.ReliefStyle.NONE)
-        self.btn_calls.connect(
-            "clicked", lambda *_: self.webview.load_uri(VK_CALLS_URL))
         self.entry_url = Gtk.Entry()
         self.entry_url.set_hexpand(True)
         self.entry_url.set_placeholder_text("https://vk.com/")
         self.entry_url.connect("activate", self._on_url_activate)
         toolbar.pack_start(nav, False, False, 0)
-        toolbar.pack_start(self.btn_calls, False, False, 0)
         toolbar.pack_start(self.entry_url, True, True, 0)
         self.pack_start(toolbar, False, False, 0)
 
@@ -235,10 +284,19 @@ class VkTab(Gtk.Box):
         self.webview = WebKit2.WebView(user_content_manager=self.ucm)
         settings = self.webview.get_settings()
         settings.set_enable_developer_extras(True)
-        # Подмена UA обязательна: иначе VK Calls считает WebKitGTK старым
-        # Safari и не даёт создать звонок.
+        # Подмена UA нужна для обычных страниц VK. На сборках WebKitGTK
+        # с WebRTC включаем и его; если WebRTC выключен на уровне сборки,
+        # настройка существует, но RTCPeerConnection не появится.
         try:
             settings.set_user_agent(BROWSER_UA)
+        except (AttributeError, TypeError):
+            pass
+        try:
+            settings.set_enable_webrtc(True)
+        except (AttributeError, TypeError):
+            pass
+        try:
+            settings.set_enable_media_stream(True)
         except (AttributeError, TypeError):
             pass
         self.webview.set_hexpand(True)
@@ -290,6 +348,13 @@ class VkTab(Gtk.Box):
             return False
         nav = decision.get_navigation_action()
         uri = nav.get_request().get_uri() or ""
+        if is_vk_calls_url(uri):
+            # VK Calls требует WebRTC, которого может не быть в WebKitGTK.
+            # Не показываем пользователю «браузер устарел» — объясняем, что
+            # для VPN звонок создаётся через API, а не через эту страницу.
+            decision.ignore()
+            GLib.idle_add(self._show_calls_notice)
+            return True
         if uri.startswith("qwdtt://") or uri.startswith("qwdtt:config"):
             decision.ignore()
             # Ссылку-конфиг подсовывает страница, а не пользователь, только
@@ -312,6 +377,12 @@ class VkTab(Gtk.Box):
             # поверхность, а нужный контент всегда открывается в этой вкладке.
             decision.ignore()
             return True
+        return False
+
+    def _show_calls_notice(self) -> bool:
+        self.emit("log", "[VK] страница звонков VK не поддерживается "
+                         "встроенным WebKit — показана подсказка")
+        self.webview.load_html(CALLS_NOTICE_HTML, "about:blank")
         return False
 
     def _on_load_changed(self, view, event) -> None:
