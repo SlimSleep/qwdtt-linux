@@ -11,7 +11,7 @@
 #      (если скрипт запущен не из клона репозитория);
 #   4. создаёт запускачер ~/.local/bin/qwdtt-gui и ярлык в меню приложений.
 #
-# Повторный запуск безопасен: уже установленное не переустанавливается.
+# Повторный запуск обновляет клиент и приложение, не переустанавливая зависимости.
 set -euo pipefail
 
 REPO_TARBALL="https://github.com/SlimSleep/qwdtt-linux/archive/refs/heads/main.tar.gz"
@@ -19,10 +19,35 @@ REPO_RELEASES="https://github.com/SlimSleep/qwdtt-linux/releases"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/qwdtt-gui"
 APPS_DIR="$HOME/.local/share/applications"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/qwdtt-gui"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/qwdtt-gui"
 
 info() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31mОШИБКА:\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+Использование:
+  curl -fsSL .../install.sh | bash
+  curl -fsSL .../install.sh | bash -s -- --update
+  curl -fsSL .../install.sh | bash -s -- --uninstall
+  bash install.sh --help
+
+  --update       обновить клиент и приложение (поведение по умолчанию)
+  --uninstall    полностью удалить приложение, клиент, ярлык и данные пользователя
+  --help         показать эту справку
+USAGE
+}
+
+ACTION="install"
+case "${1:-}" in
+  "") ;;
+  --update) ACTION="update" ;;
+  --uninstall) ACTION="uninstall" ;;
+  --help|-h) usage; exit 0 ;;
+  *) usage >&2; die "неизвестный параметр: $1" ;;
+esac
 
 fetch() {  # fetch URL OUT — скачать файл (curl или wget)
   if command -v curl >/dev/null 2>&1; then
@@ -31,6 +56,19 @@ fetch() {  # fetch URL OUT — скачать файл (curl или wget)
     wget -q -O "$2" "$1" || die "не удалось скачать $1"
   fi
 }
+
+if [ "$ACTION" = uninstall ]; then
+  rm -f -- "$BIN_DIR/wdtt-client" \
+           "$BIN_DIR/qwdtt-gui" \
+           "$APPS_DIR/qwdtt-gui.desktop"
+  rm -rf -- "$APP_DIR"
+  rm -rf -- "$CONFIG_DIR"
+  rm -rf -- "$DATA_DIR"
+  command -v update-desktop-database >/dev/null 2>&1 &&
+    update-desktop-database "$APPS_DIR" 2>/dev/null || true
+  info "qWDTT полностью удалён"
+  exit 0
+fi
 
 # ── 1. Зависимости ───────────────────────────────────────────────────────────
 #
@@ -267,13 +305,13 @@ fi
 
 mkdir -p "$BIN_DIR"
 if [ -x "$BIN_DIR/wdtt-client" ]; then
-  info "wdtt-client уже установлен: $BIN_DIR/wdtt-client"
+  info "Обновляю wdtt-client: $BIN_DIR/wdtt-client"
 else
   info "Качаю wdtt-client…"
-  fetch "$REPO_RELEASES/latest/download/wdtt-client" "$BIN_DIR/wdtt-client.tmp"
-  chmod +x "$BIN_DIR/wdtt-client.tmp"
-  mv "$BIN_DIR/wdtt-client.tmp" "$BIN_DIR/wdtt-client"
 fi
+fetch "$REPO_RELEASES/latest/download/wdtt-client" "$BIN_DIR/wdtt-client.tmp"
+chmod +x "$BIN_DIR/wdtt-client.tmp"
+mv -f "$BIN_DIR/wdtt-client.tmp" "$BIN_DIR/wdtt-client"
 
 # ── 3. Приложение ────────────────────────────────────────────────────────────
 
@@ -286,15 +324,30 @@ fi
 if [ -n "$SCRIPT_DIR" ] && [ -d "$SCRIPT_DIR/qwdtt_gui" ]; then
   APP_DIR="$SCRIPT_DIR"
   info "Приложение из клона: $APP_DIR"
-elif [ -d "$APP_DIR/qwdtt_gui" ]; then
-  info "Приложение уже установлено: $APP_DIR"
 else
-  info "Качаю приложение…"
-  mkdir -p "$APP_DIR"
-  fetch "$REPO_TARBALL" "$APP_DIR.tar.gz"
-  tar -xz -C "$APP_DIR" --strip-components=1 -f "$APP_DIR.tar.gz"
-  rm -f "$APP_DIR.tar.gz"
-  [ -d "$APP_DIR/qwdtt_gui" ] || die "архив приложения распаковался не так"
+  info "Обновляю приложение: $APP_DIR"
+  local_tmp="${APP_DIR}.update.$$"
+  local_backup="${APP_DIR}.backup.$$"
+  rm -rf -- "$local_tmp" "$local_backup"
+  mkdir -p "$local_tmp"
+  fetch "$REPO_TARBALL" "$local_tmp.tar.gz"
+  tar -xz -C "$local_tmp" --strip-components=1 -f "$local_tmp.tar.gz"
+  rm -f -- "$local_tmp.tar.gz"
+  [ -d "$local_tmp/qwdtt_gui" ] || {
+    rm -rf -- "$local_tmp"
+    die "архив приложения распаковался не так"
+  }
+  if [ -d "$APP_DIR" ]; then
+    mv "$APP_DIR" "$local_backup"
+  fi
+  if mv "$local_tmp" "$APP_DIR"; then
+    rm -rf -- "$local_backup"
+  else
+    [ ! -d "$APP_DIR" ] || rm -rf -- "$APP_DIR"
+    [ ! -d "$local_backup" ] || mv "$local_backup" "$APP_DIR"
+    rm -rf -- "$local_tmp"
+    die "не удалось заменить установку приложения"
+  fi
 fi
 
 # ── 4. Запускачер и ярлык ────────────────────────────────────────────────────

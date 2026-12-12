@@ -34,6 +34,12 @@ check "сбой PySocks не валит установку" grep -q "PySocks н�
 check "openresolv не обязателен" not_grep "openresolv"
 check "качает wdtt-client из Releases" grep -q "latest/download/wdtt-client" install.sh
 check "качает архив приложения" grep -q "archive/refs/heads/main.tar.gz" install.sh
+check "повторный запуск обновляет клиент" grep -q "Обновляю wdtt-client" install.sh
+check "повторный запуск обновляет приложение" grep -q "Обновляю приложение" install.sh
+check "есть явная команда update" grep -q -- "--update" install.sh
+check "есть команда полного удаления" grep -q -- "--uninstall" install.sh
+check "удаление очищает данные" grep -q 'rm -rf -- "$CONFIG_DIR"' install.sh
+check "удаление очищает локальные данные" grep -q 'rm -rf -- "$DATA_DIR"' install.sh
 check "создаёт запускачер" grep -q 'qwdtt_gui.main' install.sh
 check "создаёт .desktop" grep -q "qwdtt-gui.desktop" install.sh
 check "идемпотентен (проверка перед установкой)" grep -q "deps_ok; then" install.sh

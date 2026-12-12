@@ -52,8 +52,21 @@
 curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash
 ```
 
-Повторный запуск безопасен: уже установленное не переустанавливается.
+Повторный запуск обновляет `wdtt-client` и приложение. Проверка системных
+зависимостей по-прежнему пропускает уже установленные пакеты.
 Скрипт понимает Arch/Manjaro, Debian/Ubuntu, Fedora и openSUSE.
+
+Обновление явно:
+
+```bash
+curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash -s -- --update
+```
+
+Полное удаление приложения, клиента, ярлыка и пользовательских данных:
+
+```bash
+curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash -s -- --uninstall
+```
 
 ### Установка вручную
 
