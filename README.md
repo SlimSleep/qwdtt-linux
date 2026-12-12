@@ -4,7 +4,7 @@
 получение настоящих TURN-кредов аккаунта, профили («ключи») с импортом/экспортом
 `qwdtt://config`, два режима подключения и живая статистика.
 
-Стек: Python 3 + GTK3 + WebKit2 4.1 + `requests` (без pip-зависимостей).
+Стек: Python 3 + GTK3 + WebKit2 4.1/4.0 + `requests` (без pip-зависимостей).
 
 ## Что нового в 1.01
 
@@ -37,9 +37,22 @@ curl -fsSL https://github.com/SlimSleep/qwdtt-linux/raw/main/install.sh | bash
 
 | Дистрибутив | Команда |
 |-------------|---------|
-| Arch / Garuda | `sudo pacman -S python python-gobject python-requests gtk3 webkit2gtk-4.1 wireguard-tools openresolv` |
-| Debian / Ubuntu | `sudo apt install python3 python3-gi python3-requests gir1.2-gtk-3.0 gir1.2-webkit2-4.1 wireguard-tools openresolv` |
-| Fedora | `sudo dnf install python3 python3-gobject python3-requests gtk3 webkit2gtk4.1 wireguard-tools openresolv` |
+| Arch / Garuda | `sudo pacman -S python python-gobject python-requests gtk3 webkit2gtk-4.1 wireguard-tools iproute2` |
+| Debian / Ubuntu | `sudo apt install python3 python3-gi python3-requests gir1.2-gtk-3.0 gir1.2-webkit2-4.1 wireguard-tools iproute2` |
+| Fedora | `sudo dnf install python3 python3-gobject python3-requests gtk3 webkit2gtk4.1 wireguard-tools iproute` |
+
+Поддерживаются WebKit2 **4.1** (libsoup3) и **4.0** (libsoup2.4). Если в
+дистрибутиве нет пакета `…-4.1` (например, старые Debian/Ubuntu), поставьте
+`gir1.2-webkit2-4.0`; в Fedora есть оба (`webkit2gtk4.1` и `webkit2gtk4.0`),
+в Arch актуальный пакет — `webkit2gtk-4.1`. `install.sh` сам пробует
+варианты, а версия Soup подбирается автоматически.
+
+`openresolv`/`resolvconf` не нужны: GUI удаляет строку `DNS =` из
+WireGuard-конфига перед `wg-quick` и не трогает системный DNS.
+
+Для замера скорости в режиме SOCKS5 нужен PySocks (`python3-socks` в
+Debian/Ubuntu, `python-pysocks` в Arch, `python3-pysocks` в Fedora);
+`install.sh` ставит его как необязательный пакет.
 
 Дополнительно для режима «Системный VPN»: агент polkit с графическим запросом
 пароля (в KDE — `polkit-kde-agent`, в GNOME он уже есть).
@@ -203,6 +216,7 @@ GUI открывает страницу капчи во вкладке VK и в�
 ```bash
 python3 tests/test_supervisor.py   # супервизор: статистика, creds, капча, STOP
 python3 tests/test_profiles.py     # ссылки: VK-URL, хеш, qwdtt://, wdtt://, сообщение бота
+python3 tests/test_vkapi.py        # битый vk-session.json и права на куки
 python3 tests/test_vpn.py          # wg-turn.conf: чужие хуки, права, IP в shell
 python3 tests/test_theme.py        # CSS темы парсится GTK (иначе молча всё ломается)
 bash tests/test_install.sh         # install.sh: синтаксис и шаги установки
@@ -244,8 +258,8 @@ bash tests/test_install.sh         # install.sh: синтаксис и шаги 
 * **`turn_unreachable` / `TURN Allocate … failed`** — VK не отдаёт UDP-relay:
   проверьте, что в журнале адреса TURN берутся из creds VK, а не из поля
   «Порт TURN».
-* **wg-quick не поднялся** — нужен `wireguard-tools`, `openresolv` и полагент
-  (в KDE — `polkit-kde-agent`); вывод wg-quick попадает в журнал.
+* **wg-quick не поднялся** — нужен `wireguard-tools` (и `iproute2`) и
+  polkit-агент (в KDE — `polkit-kde-agent`); вывод wg-quick попадает в журнал.
 * **Туннель остался после падения** — GUI при старте покажет
   «wg-turn поднят», а при подключении переподнимет его заново.
 

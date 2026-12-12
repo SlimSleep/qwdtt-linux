@@ -5,14 +5,15 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from qwdtt_gui.profiles import (  # noqa: E402
-    LINK_HELP, Profile, default_profile, derived_profile, extract_vk_hash,
-    extract_links, parse_any_link, parse_hashes, parse_link, parse_links,
-    parse_wdtt_link, split_links, strip_vk_hash,
+    LINK_HELP, Profile, ProfileStore, default_profile, derived_profile,
+    extract_vk_hash, extract_links, parse_any_link, parse_hashes, parse_link,
+    parse_links, parse_wdtt_link, split_links, strip_vk_hash,
 )
 
 # Выдуманные хеши той же формы (base64url, 43 символа) — реальные хеши
@@ -119,7 +120,6 @@ def main() -> int:
         from urllib.parse import quote
         return "wdtt://connect?" + "&".join(
             f"{k}={quote(str(v), safe='')}" for k, v in kw.items())
-
     good = q(v=1, host="de.example.org", dtls=56000, wg=56001, local=9000,
              password="Pass1234567890ab",
              hashes=f"{HASH},{HASH2}", name="@myvpn")
@@ -145,6 +145,44 @@ def main() -> int:
         q(v=1, host="h", dtls="0", password="x" * 12, hashes=HASH)) is None)
     check("connect не трогает qwdtt",
           parse_wdtt_link(link) is None)
+
+    # Ссылка без workers/port не должна затирать настройки базового профиля
+    # значениями по умолчанию (9/9000).
+    base_opts = Profile(name="base", peer="b:1", password="pw",
+                        workers=33, listen_port=7777)
+    p_opts, _ = parse_any_link(
+        f"qwdtt://config?peer=h:2&pass=x&hashes={HASH}", base_opts)
+    check("qwdtt: воркеры наследуются, если их нет в ссылке",
+          p_opts is not None and p_opts.workers == 33,
+          str(p_opts and p_opts.workers))
+    check("qwdtt: listen_port наследуется, если его нет в ссылке",
+          p_opts is not None and p_opts.listen_port == 7777,
+          str(p_opts and p_opts.listen_port))
+
+    # host с портом внутри: не превращаем peer в host:port:port.
+    p_hp, _ = parse_any_link(
+        q(v=1, host="node.example.org:56000", password="Pass1234567890ab",
+          hashes=HASH), base)
+    check("connect: порт внутри host не дублируется",
+          p_hp is not None and p_hp.peer == "node.example.org:56000",
+          str(p_hp and p_hp.peer))
+    check("connect: host с портом задаёт dtls",
+          p_hp is not None and p_hp.peer.endswith(":56000"),
+          str(p_hp and p_hp.peer))
+
+    # IPv6: в peer нужны квадратные скобки, иначе клиент не разберёт адрес.
+    p_v6, _ = parse_any_link(
+        q(v=1, host="2001:db8::1", dtls=56000,
+          password="Pass1234567890ab", hashes=HASH), base)
+    check("connect: bare IPv6 заворачивается в скобки",
+          p_v6 is not None and p_v6.peer == "[2001:db8::1]:56000",
+          str(p_v6 and p_v6.peer))
+    p_v6b, _ = parse_any_link(
+        q(v=1, host="[2001:db8::2]", dtls=56000,
+          password="Pass1234567890ab", hashes=HASH), base)
+    check("connect: IPv6 в скобках не дублирует скобки",
+          p_v6b is not None and p_v6b.peer == "[2001:db8::2]:56000",
+          str(p_v6b and p_v6b.peer))
 
     # ── несколько ссылок сразу ────────────────────────────────────────────
     two = good + "\n" + q(v=1, host="de.example.org", dtls=56000,
@@ -240,6 +278,23 @@ def main() -> int:
           and default_profile().hash_list() == [])
     check("default_profile рабочие настройки",
           default_profile().workers == 18 and default_profile().listen_port == 9000)
+
+    # ── битый profiles.json не должен ронять приложение ───────────────────
+    with tempfile.TemporaryDirectory() as td:
+        bad = Path(td) / "profiles.json"
+        bad.write_text("[1, 2, 3]", encoding="utf-8")
+        store = ProfileStore(bad)
+        check("битый profiles.json: остаётся рабочий профиль",
+              len(store.profiles) == 1 and store.active is not None)
+
+        bad.write_text(
+            '{"profiles": [{"peer": 5, "password": ["x"], "workers": "18",'
+            ' "last_used": 3}], "active_id": []}', encoding="utf-8")
+        store = ProfileStore(bad)
+        p = store.profiles[0]
+        check("profiles.json: неверные типы полей не роняют загрузку",
+              p.peer == "" and p.password == "" and p.workers == 18
+              and p.last_used == 3.0 and store.active is not None)
 
     print()
     if fails:

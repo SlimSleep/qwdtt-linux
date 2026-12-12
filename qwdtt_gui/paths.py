@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import uuid
 from pathlib import Path
 
 APP_NAME = "qwdtt-gui"
@@ -20,6 +22,7 @@ MACHINE_ID_FILE = CONFIG_DIR / "machine-id"
 # Журнал работы: бывает полезен для диагностики, но в нём раньше жили
 # пароли из командной строки — держим закрытым и ротируем.
 LOG_FILE = DATA_DIR / "gui.log"
+
 
 def _find_client() -> Path:
     """Где лежит wdtt-client.
@@ -61,7 +64,8 @@ def ensure_dirs() -> None:
     # Файлы с секретами: пароли VPN, хеши звонков, куки VK-сессии.
     # Могли пострадать от старых версий (0644) или от umask — подправляем
     # на каждом старте, это дешевле, чем ловить момент записи.
-    for f in (PROFILES_FILE, VK_SESSION_FILE, COOKIE_DB, LOG_FILE):
+    for f in (PROFILES_FILE, VK_SESSION_FILE, COOKIE_DB, MACHINE_ID_FILE,
+              LOG_FILE):
         restrict(f)
 
 
@@ -75,24 +79,54 @@ def restrict(path: Path, mode: int = 0o600) -> None:
         pass
 
 
-def machine_id() -> str:
-    """Стабильный ID машины — из него считается device_id для VK."""
-    ensure_dirs()
-    try:
-        value = MACHINE_ID_FILE.read_text(encoding="utf-8").strip()
-        if value:
-            return value
-    except OSError:
-        pass
-    import uuid
+_MACHINE_LOCK = threading.Lock()
+_MACHINE_CACHE = ""
 
-    value = uuid.uuid4().hex
-    MACHINE_ID_FILE.write_text(value + "\n", encoding="utf-8")
-    try:
-        MACHINE_ID_FILE.chmod(0o600)
-    except OSError:
-        pass
-    return value
+
+def machine_id() -> str:
+    """Стабильный ID машины — из него считается device_id для VK.
+
+    fetch_all зовёт это из нескольких потоков одновременно; без блокировки
+    каждый сгенерировал бы свой UUID и VK увидел бы несколько устройств.
+    O_EXCL защищает ещё и от двух запущенных экземпляров GUI.
+    """
+    global _MACHINE_CACHE
+    if _MACHINE_CACHE:
+        return _MACHINE_CACHE
+    ensure_dirs()
+    with _MACHINE_LOCK:
+        if _MACHINE_CACHE:
+            return _MACHINE_CACHE
+        value = ""
+        for _ in range(2):
+            try:
+                value = MACHINE_ID_FILE.read_text(encoding="utf-8").strip()
+                if value:
+                    _MACHINE_CACHE = value
+                    return value
+            except OSError:
+                pass
+            value = uuid.uuid4().hex
+            try:
+                fd = os.open(MACHINE_ID_FILE,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue       # второй экземпляр успел создать — перечитаем
+            except OSError:
+                # Каталог недоступен: ID не сохранится, но в пределах
+                # процесса он должен остаться одним и тем же.
+                _MACHINE_CACHE = value
+                return value
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(value + "\n")
+            _MACHINE_CACHE = value
+            return value
+        try:
+            value = MACHINE_ID_FILE.read_text(encoding="utf-8").strip() or value
+        except OSError:
+            pass
+        _MACHINE_CACHE = value
+        return value
 
 
 def run_dir_for(profile_id: str) -> Path:

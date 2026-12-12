@@ -113,8 +113,8 @@ def run(proxy: str | None = None) -> dict[str, Any]:
         except ImportError:
             # requests без PySocks не умеет socks:// — скажем прямо.
             out["error"] = ("нет модуля PySocks: замер через SOCKS невозможен, "
-                            "включите системный VPN или поставьте "
-                            "python-socks")
+                            "включите системный VPN или поставьте PySocks "
+                            "(python3-socks / python-pysocks)")
             session.close()
             out["down_text"] = out["up_text"] = "—"
             return out

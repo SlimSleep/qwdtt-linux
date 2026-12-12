@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -14,8 +15,23 @@ from typing import Callable
 IFACE = "wg-turn"
 
 
-WG_QUICK = "/usr/bin/wg-quick"
-IP = "/usr/bin/ip"
+def _find_tool(name: str, *fallbacks: str) -> str:
+    """Путь к системной утилите: PATH, затем типовые места.
+
+    На Fedora/openSUSE `ip` часто лежит в /usr/sbin, а не в /usr/bin;
+    жёсткий /usr/bin/ip там просто не существует.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return fallbacks[0]
+
+
+WG_QUICK = _find_tool("wg-quick", "/usr/bin/wg-quick", "/usr/sbin/wg-quick")
+IP = _find_tool("ip", "/usr/bin/ip", "/sbin/ip", "/usr/sbin/ip")
 
 # Готовый конфиг wg-quick требует правок под эту машину:
 #  1) убрать `DNS = …` — openresolv (resolvconf) не может обновить
@@ -152,13 +168,14 @@ def _hook_up(ips: list[str]) -> str:
     иначе удалил бы только что поднятый интерфейс).
     """
     lst = " ".join(ips)
+    ip = shlex.quote(IP)
     return (
-        "gw=$(ip -4 route show default | awk 'NR==1{v=\"\";d=\"\";"
+        f"gw=$({ip} -4 route show default | awk 'NR==1{{v=\"\";d=\"\";"
         "for(i=1;i<=NF;i++){if($i==\"via\")v=$(i+1);if($i==\"dev\")d=$(i+1)};"
         "o=\"\";if(v!=\"\")o=\"via \" v;if(d!=\"\")o=o \" dev \" d;print o}'); "
         f"for a in {lst}; do "
         "[ -n \"$gw\" ] || { echo \"[GUI] обход: нет шлюза по умолчанию\" >&2; break; }; "
-        "ip route replace \"$a/32\" $gw || "
+        f"{ip} route replace \"$a/32\" $gw || "
         "echo \"[GUI] обход: не добавлена $a/32\" >&2; done; true"
     )
 
@@ -166,7 +183,8 @@ def _hook_up(ips: list[str]) -> str:
 def _hook_down(ips: list[str]) -> str:
     """PostDown: снять хост-руты (wg-quick удаляет только свои правила)."""
     lst = " ".join(ips)
-    return (f"for a in {lst}; do ip route del \"$a/32\" 2>/dev/null || true; "
+    ip = shlex.quote(IP)
+    return (f"for a in {lst}; do {ip} route del \"$a/32\" 2>/dev/null || true; "
             "done; true")
 
 
@@ -186,7 +204,8 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
         return [f"[GUI] не прочитать {path}: {exc}"]
 
     out_lines: list[str] = []
-    removed = False
+    dns_removed = False
+    changed = False
     dropped_hooks = False
     insert_at: int | None = None
     in_iface = False
@@ -202,12 +221,14 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
             out_lines.append(line)
             continue
         if key == DNS_LINE_PREFIX:
-            removed = True
+            dns_removed = True
+            changed = True
             continue
         if key in _WG_DROPPED_KEYS:
             # Хуки wg-quick выполняются root'ом — конфиг пишет клиент,
             # а не мы, поэтому чужие PreUp/PostUp тут не проходят (см.
             # _WG_DROPPED_KEYS). Свои обходные хуки добавляем ниже.
+            changed = True
             if key in ("postup", "postdown"):
                 dropped_hooks = True    # не дублируем хуки при повторной правке
             continue
@@ -219,12 +240,13 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
     if bypass:
         hooks = ["PostUp = " + _hook_up(bypass), "PostDown = " + _hook_down(bypass)]
         out_lines[insert_at:insert_at] = hooks
+        changed = True
         notes.append("[GUI] обход туннеля (хост-руты /32 в main): "
                      + ", ".join(bypass))
     elif not dropped_hooks:
         notes.append("[GUI] обход туннеля не настроен: список адресов пуст")
 
-    if removed or dropped_hooks or bypass:
+    if changed:
         try:
             path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
         except OSError as exc:
@@ -243,7 +265,7 @@ def prepare_wg_conf(path: Path, bypass: list[str] | None = None) -> list[str]:
             bypass_file(path).unlink()
     except OSError:
         pass
-    if removed:
+    if dns_removed:
         notes.append("[GUI] wg-conf: убрана строка DNS (openresolv "
                      "конфликтует с NetworkManager) — DNS остаётся "
                      "от роутера, шлюз идёт мимо туннеля")
@@ -269,7 +291,8 @@ def clear_bypass_routes(ips: list[str]) -> str:
     if not good:
         return ""
     lst = " ".join(good)
-    return (f'for a in {lst}; do "{IP}" route del "$a/32" 2>/dev/null '
+    ip = shlex.quote(IP)
+    return (f'for a in {lst}; do {ip} route del "$a/32" 2>/dev/null '
             "|| true; done; ")
 
 
@@ -416,13 +439,8 @@ def wg_down(conf: Path, done: Callable[[bool, str], None]) -> None:
         # Конфиг недоступен/не совпал — снимаем интерфейс напрямую
         # и заодно убираем обходные хост-руты (PostDown не выполнится).
         cleanup = clear_bypass_routes(read_bypass(conf))
-        script = f'"{IP}" link delete dev "{IFACE}"; {cleanup}true'
+        script = f'{shlex.quote(IP)} link delete dev "{IFACE}"; {cleanup}true'
         ok2, out2 = _run(cmd + ["sh", "-c", script])
         return ok2, out + ("\n" + out2 if out2 else "")
 
     _bg(work, done)
-
-
-def wg_status() -> tuple[bool, str]:
-    up = interface_exists()
-    return up, ("wg-turn поднят" if up else "wg-turn не поднят")

@@ -43,6 +43,10 @@ class ClientSupervisor(GObject.Object):
         self.cwd: Path | None = None
         self._stdin_lock = threading.Lock()
         self._reader: threading.Thread | None = None
+        # Номер запуска: события старого процесса не должны попасть в UI
+        # уже после нового подключения (иначе «exited» старого клиента
+        # сбрасывает состояние свежего).
+        self._gen = 0
 
     # ── Запуск / остановка ──────────────────────────────────────────────────
 
@@ -55,7 +59,7 @@ class ClientSupervisor(GObject.Object):
             return False
         self.cwd = Path(cwd)
         try:
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 argv,
                 cwd=str(self.cwd),
                 stdin=subprocess.PIPE,
@@ -70,21 +74,23 @@ class ClientSupervisor(GObject.Object):
             self.emit("line", f"[GUI] Не удалось запустить клиент: {exc}")
             self.proc = None
             return False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._gen += 1
+        self.proc = proc
+        self._reader = threading.Thread(target=self._read_loop,
+                                        args=(proc, self._gen), daemon=True)
         self._reader.start()
         return True
 
-    def _read_loop(self) -> None:
-        proc = self.proc
-        if proc is None or proc.stdout is None:
+    def _read_loop(self, proc: subprocess.Popen, gen: int) -> None:
+        if proc.stdout is None:
             return
         try:
             for raw in proc.stdout:
                 line = raw.rstrip("\n")
-                GLib.idle_add(self._handle_line, line)
+                GLib.idle_add(self._handle_line, line, gen)
         finally:
             code = proc.wait()
-            GLib.idle_add(self._handle_exit, code)
+            GLib.idle_add(self._handle_exit, code, gen)
 
     def stop(self, timeout: float = 6.0) -> None:
         """Мягкая остановка: STOP → ожидание → terminate → kill."""
@@ -105,6 +111,8 @@ class ClientSupervisor(GObject.Object):
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         pass
+        if self.proc is proc:
+            self.proc = None
 
     def send(self, command: str) -> bool:
         proc = self.proc
@@ -120,7 +128,9 @@ class ClientSupervisor(GObject.Object):
 
     # ── Разбор stdout (главный поток) ───────────────────────────────────────
 
-    def _handle_line(self, line: str) -> bool:
+    def _handle_line(self, line: str, gen: int) -> bool:
+        if gen != self._gen:
+            return False       # строка уже остановленного клиента
         m = STATS_RE.search(line)
         if m:
             self.emit("stats", {
@@ -158,6 +168,7 @@ class ClientSupervisor(GObject.Object):
             self.emit("line", line)
         return False
 
-    def _handle_exit(self, code: int) -> bool:
-        self.emit("exited", code)
+    def _handle_exit(self, code: int, gen: int) -> bool:
+        if gen == self._gen:
+            self.emit("exited", code)
         return False

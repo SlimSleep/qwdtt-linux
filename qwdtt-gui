@@ -3,4 +3,22 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m qwdtt_gui.main "$@"
+
+# python3 из PATH может быть pyenv/conda и не видеть системный python3-gi.
+python_ok() {
+  "$1" -c 'import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+import requests
+import qwdtt_gui.webkit_compat' >/dev/null 2>&1
+}
+PY="${QWDTT_PYTHON:-python3}"
+if ! python_ok "$PY"; then
+  for cand in /usr/bin/python3 /usr/local/bin/python3; do
+    if [ -x "$cand" ] && python_ok "$cand"; then
+      PY="$cand"
+      break
+    fi
+  done
+fi
+exec "$PY" -m qwdtt_gui.main "$@"

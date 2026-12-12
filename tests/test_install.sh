@@ -23,6 +23,15 @@ check "есть установка зависимостей" grep -q "install_de
 check "есть пакеты для pacman" grep -q "webkit2gtk-4.1" install.sh
 check "есть пакеты для apt" grep -q "gir1.2-webkit2-4.1" install.sh
 check "есть пакеты для dnf" grep -q "webkit2gtk4.1" install.sh
+check "есть пакеты для zypper" grep -q "webkit2gtk4_1" install.sh
+check "есть fallback WebKit 4.0" grep -q "webkit2gtk-4.0" install.sh
+check "есть проверка Soup" grep -q "Soup" install.sh
+check "диагностика по каждой зависимости" grep -q "deps_report" install.sh
+check "apt без debconf-диалогов" grep -q "DEBIAN_FRONTEND=noninteractive" install.sh
+check "не читает stdin скрипта" grep -q "</dev/null" install.sh
+check "PySocks ставится опционально" grep -q "python3-socks" install.sh
+check "сбой PySocks не валит установку" grep -q "PySocks не установился" install.sh
+check "openresolv не обязателен" not_grep "openresolv"
 check "качает wdtt-client из Releases" grep -q "latest/download/wdtt-client" install.sh
 check "качает архив приложения" grep -q "archive/refs/heads/main.tar.gz" install.sh
 check "создаёт запускачер" grep -q 'qwdtt_gui.main' install.sh

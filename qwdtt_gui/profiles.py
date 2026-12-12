@@ -108,7 +108,23 @@ class Profile:
     @classmethod
     def from_dict(cls, data: dict) -> "Profile":
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        return cls(**{k: v for k, v in data.items() if k in known})
+        defaults = cls()
+        values: dict = {}
+        for key, value in data.items():
+            if key not in known:
+                continue
+            default = getattr(defaults, key)
+            if key == "last_used":
+                # JSON может дать целое — принимаем оба числовых типа.
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    values[key] = float(value)
+                continue
+            if (isinstance(value, type(default))
+                    and not isinstance(value, bool)):
+                values[key] = value
+            # Битое поле (строка вместо числа, список вместо строки…)
+            # игнорируем: профиль должен загрузиться, а не уронить GUI.
+        return cls(**values)
 
 
 def default_profile() -> Profile:
@@ -148,8 +164,15 @@ class ProfileStore:
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.profiles = [Profile.from_dict(p) for p in data.get("profiles", [])]
-            self.active_id = data.get("active_id", "")
+            if not isinstance(data, dict):
+                raise ValueError("profiles.json: ожидался объект")
+            raw_profiles = data.get("profiles", [])
+            if not isinstance(raw_profiles, list):
+                raise ValueError("profiles.json: profiles должен быть списком")
+            self.profiles = [Profile.from_dict(p) for p in raw_profiles
+                             if isinstance(p, dict)]
+            active_id = data.get("active_id", "")
+            self.active_id = active_id if isinstance(active_id, str) else ""
         except (OSError, ValueError, TypeError):
             self.profiles = []
             self.active_id = ""
@@ -248,18 +271,23 @@ def parse_link(text: str) -> Profile | None:
         peer = one("peer")
         if not peer:
             return None
-        workers = one("workers", "9")
-        port = one("port", "9000")
+        workers_raw = one("workers")
+        port_raw = one("port")
+        workers = int(workers_raw) if (
+            workers_raw.isdigit() and 1 <= int(workers_raw) <= 64) else 9
+        port = _port_ok(port_raw) or 9000
         p = Profile(
-            name=one("name", "Импортированный"),
+            name=one("name") or "Импортированный",
             peer=peer,
             password=one("pass") or one("password"),
             hashes=one("hashes") or one("vkHashes"),
-            workers=int(workers) if workers.isdigit() else 9,
-            listen_port=int(port) if port.isdigit() else 9000,
+            workers=workers,
+            listen_port=port,
             diag_key=one("dk"),
         )
         # Что ссылка дала явно — это нельзя затирать наследованием от base.
+        # Значения по умолчанию (9 воркеров, 9000) явными не считаются:
+        # иначе они перебивали бы настройки текущего профиля.
         given: set[str] = {"peer"}
         if one("pass") or one("password"):
             given.add("password")
@@ -267,9 +295,9 @@ def parse_link(text: str) -> Profile | None:
             given.add("hashes")
         if one("name"):
             given.add("name")
-        if port.isdigit():
+        if _port_ok(port_raw) is not None:
             given.add("listen_port")
-        if workers.isdigit():
+        if workers_raw.isdigit() and 1 <= int(workers_raw) <= 64:
             given.add("workers")
         if one("dk"):
             given.add("diag_key")
@@ -313,6 +341,34 @@ _WDTT_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _host_and_port(raw: str) -> tuple[str, int | None]:
+    """`host`, `host:port`, `https://host:port/path`, `[IPv6]:port` → (host, port).
+
+    Боты присылают host по-разному; если порт уже есть в host, он имеет
+    смысл DTLS-порта. Иначе из `example.org:56000` получался peer
+    `example.org:56000:56000` и клиент падал на «too many colons».
+    """
+    value = (raw or "").strip()
+    if not value:
+        return "", None
+    if "://" in value:
+        parsed = urlparse(value)
+        value = parsed.netloc or parsed.path
+    value = value.split("/", 1)[0].split("?", 1)[0]
+    if value.startswith("["):
+        end = value.find("]")
+        if end != -1:
+            host = value[:end + 1]
+            rest = value[end + 1:]
+            if rest.startswith(":"):
+                return host, _port_ok(rest[1:])
+            return host, None
+    if value.count(":") == 1:
+        host, port = value.rsplit(":", 1)
+        return host.strip(), _port_ok(port)
+    return value.strip(), None
+
+
 def _parse_wdtt_connect(s: str) -> Profile | None:
     """wdtt://connect?v=1&host=…&dtls=…&password=…&hashes=…&name=…"""
     parsed = urlparse(s)
@@ -329,16 +385,17 @@ def _parse_wdtt_connect(s: str) -> Profile | None:
                 return vals[0].strip()
         return ""
 
-    host = one("host")
-    dtls = _port_ok(one("dtls"))
+    host, host_port = _host_and_port(one("host"))
+    dtls = _port_ok(one("dtls")) or host_port
     password = one("password")
     hashes = ",".join(parse_hashes(one("hashes")))
     if not host or dtls is None or not password or not hashes:
         return None
     listen = _port_ok(one("local"))
+    peer_host = host if host.startswith("[") or ":" not in host else f"[{host}]"
     p = Profile(
         name=one("name") or f"Ключ {host}",
-        peer=f"{host}:{dtls}",
+        peer=f"{peer_host}:{dtls}",
         password=password,
         hashes=hashes,
     )
@@ -392,8 +449,10 @@ def parse_wdtt_link(text: str) -> Profile | None:
 _VK_CALL_RE = re.compile(
     r"^(?:https?://)?(?:www\.|m\.)?vk\.(?:com|ru)/call/join/"
     r"([A-Za-z0-9_\-]+)", re.I)
-# «Голый» хеш звонка (base64url)
-_BARE_HASH_RE = re.compile(r"^[A-Za-z0-9_\-]{8,}$")
+# «Голый» хеш звонка (base64url). Настоящие хеши VK — 43 символа;
+# порог 16 отсекает обычные английские слова из сообщений бота
+# («connection», «notification»), которые иначе становились профилями.
+_BARE_HASH_RE = re.compile(r"^[A-Za-z0-9_\-]{16,}$")
 # Параметры, которые новый «ключ» наследует от текущего профиля:
 # сервер/пароль/настройки вводить заново не нужно.
 _INHERIT_FIELDS = (

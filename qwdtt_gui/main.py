@@ -14,7 +14,6 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("WebKit2", "4.1")
 
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
@@ -265,10 +264,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connecting = False
         self._stopping = False
         self._user_disconnect = False
+        self._connect_gen = 0          # отменяет устаревшие фоновые попытки
         self._wg_conf: Path | None = None
         self._wg_we_up = False
         self._wg_up_started = False
-        self._inflight_vk: set[str] = set()
+        self._wg_up_gen = 0            # какому подключению принадлежит подъём
+        self._pending_wg_conf: Path | None = None
+        self._inflight_vk: set[tuple[str, int]] = set()
         self._log_lines: deque[str] = deque(maxlen=500)
         self._form_loading = False
         self._shutting_down = False
@@ -947,22 +949,28 @@ class MainWindow(Gtk.ApplicationWindow):
             self._select_listbox_row()
 
     def _load_form(self, p: Profile) -> None:
+        was = self._form_loading
         self._form_loading = True
-        self.entry_name.set_text(p.name)
-        self.entry_peer.set_text(p.peer)
-        self.entry_password.set_text(p.password)
-        self.view_hashes.get_buffer().set_text(p.hashes)
-        self.spin_workers.set_value(p.workers)
-        self.spin_per_hash.set_value(p.account_per_hash)
-        self.spin_port.set_value(p.listen_port)
-        self.entry_socks.set_text(p.socks_addr)
-        self.combo_obfs.set_active_id(p.obfs if p.obfs in ("audio", "video") else "audio")
-        self.entry_dns.set_text(p.go_dns)
-        self.entry_turn_port.set_text(p.turn_port)
-        self.combo_turn_tp.set_active_id(p.turn_transport or "")
-        self.radio_vpn.set_active(p.mode != "socks")
-        self.radio_socks.set_active(p.mode == "socks")
-        self._form_loading = False
+        try:
+            self.entry_name.set_text(p.name)
+            self.entry_peer.set_text(p.peer)
+            self.entry_password.set_text(p.password)
+            self.view_hashes.get_buffer().set_text(p.hashes)
+            self.spin_workers.set_value(p.workers)
+            self.spin_per_hash.set_value(p.account_per_hash)
+            self.spin_port.set_value(p.listen_port)
+            self.entry_socks.set_text(p.socks_addr)
+            self.combo_obfs.set_active_id(
+                p.obfs if p.obfs in ("audio", "video") else "audio")
+            self.entry_dns.set_text(p.go_dns)
+            self.entry_turn_port.set_text(p.turn_port)
+            self.combo_turn_tp.set_active_id(p.turn_transport or "")
+            self.radio_vpn.set_active(p.mode != "socks")
+            self.radio_socks.set_active(p.mode == "socks")
+        finally:
+            # Ошибка в одном виджете не должна навсегда «замораживать»
+            # обработчики changed/row-selected.
+            self._form_loading = was
 
     def _form_to_profile(self, p: Profile) -> Profile:
         p.name = self.entry_name.get_text().strip() or "Без имени"
@@ -1211,7 +1219,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         added = self._adopt_profiles(profiles)
         for p in profiles:
-            self._append_log(f"[GUI] Добавлен подключение «{p.name}»")
+            self._append_log(f"[GUI] Добавлено подключение «{p.name}»")
         if errors:
             for e in errors[:5]:
                 self._append_log(f"[GUI] пропущено: {e}")
@@ -1280,11 +1288,16 @@ class MainWindow(Gtk.ApplicationWindow):
                 self.store.add(profile)
                 added += 1
                 continue
+            # Обновляем только то, что пришло именно из ссылки: остальные
+            # поля профиля-ссылки унаследованы от активного профиля, и
+            # перезаписывать ими настройки найденного ключа нельзя.
+            given = getattr(profile, "_from_link", set())
             for f in ("workers", "listen_port", "mode", "socks_addr",
                       "account_per_hash", "obfs", "go_dns",
                       "turn_port", "turn_transport", "diag_key"):
-                setattr(target, f, getattr(profile, f))
-            if profile.name:
+                if f in given:
+                    setattr(target, f, getattr(profile, f))
+            if profile.name and "name" in given:
                 target.name = profile.name
             target.hashes = ",".join(dict.fromkeys(
                 target.hash_list() + profile.hash_list()))
@@ -1307,7 +1320,6 @@ class MainWindow(Gtk.ApplicationWindow):
             _error_dialog(self, "Не разобрана ссылка",
                           "\n".join(errors) or LINK_HELP)
             return
-        before = {p.id for p in self.store.profiles}
         added = self._adopt_profiles(profiles)
         self.entry_link.set_text("")
         names = ", ".join(f"«{p.name}»" for p in profiles[:3])
@@ -1420,27 +1432,33 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connecting = True
         self._stopping = False
         self._user_disconnect = False
-        self._wg_up_started = False
+        # Не сбрасываем _wg_up_started: если прошлый wg-quick ещё ждёт
+        # пароль, новый запуск должен встать в очередь, а не стартовать
+        # параллельно на том же интерфейсе.
+        self._connect_gen += 1
+        gen = self._connect_gen
         self.btn_connect.set_sensitive(False)
         self._set_state("Получение TURN-creds…")
         self._append_log(f"[GUI] Подключение: {profile.name} ({profile.peer}), "
                          f"режим {profile.mode}")
-        threading.Thread(target=self._prefetch_worker, args=(profile,),
+        threading.Thread(target=self._prefetch_worker, args=(profile, gen),
                          daemon=True).start()
 
-    def _prefetch_worker(self, profile: Profile) -> None:
+    def _prefetch_worker(self, profile: Profile, gen: int) -> None:
         hashes = profile.hash_list()
         try:
             self.joiner.session = self.vk_tab.get_session() or self.joiner.session
             creds = fetch_all(self.joiner, hashes,
                               lambda h: profile.device_id_for(h))
         except VkAuthError as exc:
-            GLib.idle_add(self._connect_failed, f"VK: {exc}")
+            GLib.idle_add(self._connect_failed, f"VK: {exc}", gen)
             return
         except Exception as exc:  # noqa: BLE001
             GLib.idle_add(self._connect_failed,
-                          f"{exc.__class__.__name__}: {exc}")
+                          f"{exc.__class__.__name__}: {exc}", gen)
             return
+        if gen != self._connect_gen:
+            return              # пользователь уже отменил подключение
 
         run_dir = paths.run_dir_for(profile.id)
         creds_file = run_dir / "vk-creds.json"
@@ -1453,7 +1471,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 fh.write(VkJoiner.creds_file_payload(creds))
             creds_file.chmod(0o600)   # старый файл мог иметь чужие права
         except OSError as exc:
-            GLib.idle_add(self._connect_failed, f"не записать creds: {exc}")
+            GLib.idle_add(self._connect_failed, f"не записать creds: {exc}", gen)
             return
 
         wg_conf = run_dir / "wg-turn.conf"
@@ -1464,7 +1482,7 @@ class MainWindow(Gtk.ApplicationWindow):
             pass
 
         argv = self._build_argv(profile, hashes, creds_file)
-        GLib.idle_add(self._start_client, argv, run_dir, profile)
+        GLib.idle_add(self._start_client, argv, run_dir, profile, gen)
 
     @staticmethod
     def _build_argv(profile: Profile, hashes: list[str], creds_file: Path) -> list[str]:
@@ -1492,15 +1510,19 @@ class MainWindow(Gtk.ApplicationWindow):
             argv += ["-socks", profile.socks_addr]
         return argv
 
-    def _start_client(self, argv: list[str], run_dir: Path, profile: Profile) -> bool:
-        if self._shutting_down:
+    def _start_client(self, argv: list[str], run_dir: Path, profile: Profile,
+                      gen: int) -> bool:
+        if (self._shutting_down or self._stopping
+                or gen != self._connect_gen):
+            self._append_log(f"[GUI] Подключение «{profile.name}» отменено")
             return False
         self._wg_conf = run_dir / "wg-turn.conf"
         self._append_log("[GUI] Запуск: " + _scrub_argv(argv))
         if not self.client.start(argv, run_dir):
-            self._connecting = False
-            self.btn_connect.set_sensitive(True)
-            self._set_state("Не удалось запустить клиент")
+            if gen == self._connect_gen:
+                self._connecting = False
+                self.btn_connect.set_sensitive(True)
+                self._set_state("Не удалось запустить клиент")
             return False
         self._connecting = False
         self._set_connect_mode(True)
@@ -1522,7 +1544,9 @@ class MainWindow(Gtk.ApplicationWindow):
         except Exception:  # noqa: BLE001 — не мешать подключению
             pass
 
-    def _connect_failed(self, message: str) -> bool:
+    def _connect_failed(self, message: str, gen: int) -> bool:
+        if gen != self._connect_gen:
+            return False           # ошибка устаревшей попытки
         self._connecting = False
         self.btn_connect.set_sensitive(True)
         self._set_connect_mode(False)
@@ -1535,18 +1559,35 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _on_config_saved(self, _client, path: str) -> bool:
         self._append_log(f"[GUI] Конфиг WireGuard сохранён: {path}")
+        if (self._stopping or self._shutting_down
+                or not self.client.is_running):
+            return False
         if self._profile is None or self._profile.mode != "vpn":
             if self._profile is not None and self._profile.mode == "socks":
                 self._set_state(f"SOCKS5 активен: {self._profile.socks_addr}")
                 self.btn_copy_socks.show()
                 self.lbl_tunnel.set_text(f"SOCKS5 {self._profile.socks_addr}")
             return False
-        if self._wg_up_started:
-            return False
-        self._wg_up_started = True
-        self._set_state("Поднимаем wg-quick — введите пароль root…")
         conf = Path(path)
         self._wg_conf = conf
+        if self._wg_up_started:
+            if self._wg_up_gen == self._connect_gen:
+                return False       # этот туннель уже поднимается
+            # Предыдущая попытка всё ещё ждёт пароль pkexec. Два wg-quick
+            # на один интерфейс одновременно запускать нельзя — начнём,
+            # когда она завершится (см. _resume_pending_wg).
+            self._pending_wg_conf = conf
+            self._append_log("[GUI] Жду завершения предыдущего wg-quick…")
+            return False
+        self._begin_wg_up(conf)
+        return False
+
+    def _begin_wg_up(self, conf: Path) -> None:
+        self._wg_up_started = True
+        self._wg_up_gen = self._connect_gen
+        self._pending_wg_conf = None
+        self._set_state("Поднимаем wg-quick — введите пароль root…")
+        gen = self._connect_gen
         peer = self._profile.peer if self._profile else ""
         bypass_box: list[str] = []
 
@@ -1554,7 +1595,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if ok and bypass_box:
                 for note in check_bypass(bypass_box):
                     GLib.idle_add(self._append_log, note)
-            GLib.idle_add(self._wg_up_finished, ok, out)
+            GLib.idle_add(self._wg_up_finished, ok, out, gen, conf)
 
         def work() -> None:
             # Резолв peer и правка конфига — вне GTK-потока: DNS может ждать.
@@ -1565,12 +1606,57 @@ class MainWindow(Gtk.ApplicationWindow):
             wg_up(conf, done)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _resume_pending_wg(self) -> bool:
+        """Запустить отложенный подъём после старого wg-quick."""
+        conf = self._pending_wg_conf
+        self._pending_wg_conf = None
+        if conf is None:
+            return False
+        if (self._stopping or self._shutting_down or self._wg_up_started
+                or not self.client.is_running or self._profile is None
+                or self._profile.mode != "vpn"):
+            return False
+        self._append_log("[GUI] Продолжаю подъём туннеля после wg-quick")
+        self._begin_wg_up(conf)
         return False
 
-    def _wg_up_finished(self, ok: bool, out: str) -> bool:
+    def _wg_up_finished(self, ok: bool, out: str, gen: int,
+                        conf: Path) -> bool:
         if out.strip():
             for line in out.strip().splitlines()[-6:]:
                 self._append_log(f"[wg-quick] {line}")
+        if gen == self._wg_up_gen:
+            # Снимаем флаг только со своего поколения: иначе поздний
+            # callback старой попытки разблокирует новый wg-quick.
+            self._wg_up_started = False
+            self._wg_up_gen = 0
+        stale = (gen != self._connect_gen or self._stopping
+                 or self._shutting_down)
+        if stale or not self.client.is_running:
+            # Пользователь уже отключился / запустил другое подключение
+            # или клиент успел упасть, пока pkexec показывал пароль.
+            # Поднятый в этот момент туннель нельзя оставлять: он уведёт
+            # трафик в никуда.
+            if ok:
+                if self._stopping or self._shutting_down:
+                    # _disconnect/_begin_shutdown дождались флага и сами
+                    # снимут туннель — не показываем второй pkexec.
+                    return False
+                self._append_log("[GUI] устаревший wg-quick завершён — "
+                                 "снимаю туннель")
+
+                def down_done(ok2: bool, _out: str) -> None:
+                    GLib.idle_add(
+                        self._append_log,
+                        "[GUI] устаревший туннель снят" if ok2
+                        else "[GUI] не удалось снять устаревший туннель")
+                    GLib.idle_add(self._resume_pending_wg)
+
+                wg_down(conf, down_done)
+            else:
+                self._resume_pending_wg()
+            return False
         if ok:
             self._wg_we_up = True
             self._set_state("Подключено (системный VPN)")
@@ -1578,20 +1664,26 @@ class MainWindow(Gtk.ApplicationWindow):
             self.btn_copy_socks.hide()
             self._append_log("[GUI] Туннель поднят")
         else:
+            self._wg_we_up = False
             self._set_state("Ошибка wg-quick")
             _error_dialog(self, "wg-quick не смог поднять туннель", out)
+        self._resume_pending_wg()
         return False
 
     def _on_vk_auth_required(self, _client, h: str) -> bool:
-        if h in self._inflight_vk:
+        if (self._stopping or self._shutting_down
+                or not self.client.is_running):
             return False
-        self._inflight_vk.add(h)
+        key = (h, self._connect_gen)
+        if key in self._inflight_vk:
+            return False
+        self._inflight_vk.add(key)
         self._append_log(f"[GUI] Клиент запросил свежие TURN-creds ({h[:8]}…)")
-        threading.Thread(target=self._refresh_creds_worker, args=(h,),
-                         daemon=True).start()
+        threading.Thread(target=self._refresh_creds_worker,
+                         args=(h, self._connect_gen), daemon=True).start()
         return False
 
-    def _refresh_creds_worker(self, h: str) -> None:
+    def _refresh_creds_worker(self, h: str, gen: int) -> None:
         # ВАЖНО: функция крутится в отдельном потоке, а GTK не потокобезопасен.
         # Поэтому все записи в журнал — только через GLib.idle_add.
         def log(msg: str) -> None:
@@ -1599,14 +1691,17 @@ class MainWindow(Gtk.ApplicationWindow):
 
         profile = self._profile
         if profile is None:
-            self._inflight_vk.discard(h)
+            self._inflight_vk.discard((h, gen))
             return
         attempt = 0
-        while self.client.is_running and attempt < 4:
+        while (self.client.is_running and gen == self._connect_gen
+               and attempt < 4):
             attempt += 1
             try:
                 self.joiner.session = self.vk_tab.get_session() or self.joiner.session
                 creds = self.joiner.fetch(h, profile.device_id_for(h))
+                if gen != self._connect_gen:
+                    break          # уже подключились к другому профилю
                 if not self.client.send(VkJoiner.encode_line(h, creds)):
                     log("[GUI] клиент уже остановлен — creds не отправлены")
                     break
@@ -1621,10 +1716,10 @@ class MainWindow(Gtk.ApplicationWindow):
                     f"(попытка {attempt}/4)")
                 time.sleep(15)
         else:
-            if self.client.is_running:
+            if self.client.is_running and gen == self._connect_gen:
                 log("[GUI] не удалось получить creds — отменяю ожидание")
                 self.client.send(f"TURN_CREDS|error:{h}")
-        self._inflight_vk.discard(h)
+        self._inflight_vk.discard((h, gen))
         GLib.idle_add(self._update_creds_label)
 
     def _on_captcha_request(self, _client, mode: str, redirect_uri: str,
@@ -1690,7 +1785,10 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._stopping = True
         self._user_disconnect = True
+        self._connect_gen += 1        # отменяем prefetch/старый wg-quick
+        self._pending_wg_conf = None
         was_up = self._wg_we_up
+        wg_inflight = self._wg_up_started and not self._wg_we_up
         self._wg_we_up = False
         self.btn_connect.set_sensitive(False)
         self._set_state("Останавливаю…")
@@ -1700,7 +1798,13 @@ class MainWindow(Gtk.ApplicationWindow):
 
         def worker() -> None:
             self.client.stop()
-            if was_up:
+            if wg_inflight:
+                # pkexec мог ещё показывать пароль; дождёмся результата,
+                # иначе туннель поднимется уже после «Отключено».
+                deadline = time.time() + 30
+                while self._wg_up_started and time.time() < deadline:
+                    time.sleep(0.1)
+            if was_up or (wg_inflight and interface_exists()):
                 conf = self._wg_conf or (paths.run_dir_for(self.store.active_id)
                                          / "wg-turn.conf")
                 event = threading.Event()
@@ -1803,16 +1907,25 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._connect_gen += 1        # отменяем prefetch
+        self._pending_wg_conf = None
         self.btn_connect.set_sensitive(False)
         self._set_state("Выход…")
         was_up = self._wg_we_up
+        wg_inflight = self._wg_up_started and not self._wg_we_up
         self._wg_we_up = False
         if was_up:
             self._append_log("[GUI] причина снятия туннеля: выход из приложения")
 
         def worker() -> None:
             self.client.stop()
-            if was_up:
+            if wg_inflight:
+                # wg-quick мог ещё ждать пароль в pkexec: не выходим,
+                # пока не узнаем, поднялся ли туннель.
+                deadline = time.time() + 30
+                while self._wg_up_started and time.time() < deadline:
+                    time.sleep(0.1)
+            if was_up or (wg_inflight and interface_exists()):
                 conf = self._wg_conf or (paths.run_dir_for(self.store.active_id)
                                          / "wg-turn.conf")
                 event = threading.Event()
@@ -1820,12 +1933,18 @@ class MainWindow(Gtk.ApplicationWindow):
                 event.wait(120)
             GLib.idle_add(self._really_quit)
 
-        if self.client.is_running or was_up:
+        if self.client.is_running or was_up or wg_inflight:
             threading.Thread(target=worker, daemon=True).start()
         else:
             GLib.idle_add(self._really_quit)
 
     def _really_quit(self) -> bool:
+        try:
+            if self._creds_updater:
+                GLib.source_remove(self._creds_updater)
+                self._creds_updater = 0
+        except Exception:  # noqa: BLE001 — источник мог уже исчезнуть
+            pass
         self.destroy()
         return False
 

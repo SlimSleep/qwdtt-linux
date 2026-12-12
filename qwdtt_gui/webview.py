@@ -8,13 +8,12 @@ from typing import Callable
 import gi
 
 gi.require_version("Gtk", "3.0")
-gi.require_version("WebKit2", "4.1")
-gi.require_version("Soup", "3.0")
 
-from gi.repository import GLib, GObject, Gtk, Soup, WebKit2  # noqa: E402
+from gi.repository import GLib, GObject, Gtk  # noqa: E402
 
 from .paths import COOKIE_DB, VK_SESSION_FILE, restrict  # noqa: E402
 from .vkapi import VkSession  # noqa: E402
+from .webkit_compat import Soup, WebKit2  # noqa: E402
 
 # Перехват ответа captchaNotRobot.check → success_token (порт interceptorJSCode
 # из CaptchaWebViewManager.kt). Скрипт ставится на каждую страницу, но

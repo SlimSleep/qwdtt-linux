@@ -76,18 +76,26 @@ class VkSession:
     def from_dict(cls, data: dict) -> "VkSession | None":
         if not isinstance(data, dict):
             return None
-        cookies = data.get("cookies") or {}
-        if not cookies:
+        cookies = data.get("cookies")
+        if not isinstance(cookies, dict) or not cookies:
             return None
-        sess = cls(cookies, data.get("ua", ""))
-        sess.saved_at = float(data.get("saved_at") or time.time())
+        clean = {domain: raw for domain, raw in cookies.items()
+                 if isinstance(domain, str) and isinstance(raw, str) and raw}
+        if not clean:
+            return None
+        ua = data.get("ua", "")
+        sess = cls(clean, ua if isinstance(ua, str) else "")
+        try:
+            sess.saved_at = float(data.get("saved_at") or time.time())
+        except (TypeError, ValueError):
+            sess.saved_at = time.time()
         return sess
 
     @classmethod
     def load(cls, path) -> "VkSession | None":
         try:
             return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             return None
 
     def save(self, path) -> None:
@@ -110,13 +118,25 @@ class VkJoiner:
 
     def __init__(self, session: VkSession | None = None) -> None:
         self.session = session
-        self._http = requests.Session()
-        self._http.trust_env = False        # без прокси из окружения — детерминированно
+        # fetch_all ходит в VK из нескольких потоков, а requests.Session
+        # не рассчитан на параллельное использование: у каждого потока
+        # свой экземпляр.
+        self._http_local = threading.local()
         self._lock = threading.Lock()
+        self._token_lock = threading.Lock()
         self._access_token: str = ""
         self._access_token_at: float = 0.0
         self._creds: dict[str, tuple[float, dict]] = {}   # hash -> (время, payload)
         self.last_fetch_ms: dict[str, int] = {}
+
+    @property
+    def _http(self) -> requests.Session:
+        http = getattr(self._http_local, "session", None)
+        if http is None:
+            http = requests.Session()
+            http.trust_env = False   # без прокси из окружения — детерминированно
+            self._http_local.session = http
+        return http
 
     # ── HTTP ────────────────────────────────────────────────────────────────
 
@@ -163,32 +183,38 @@ class VkJoiner:
         now = time.time()
         if self._access_token and now - self._access_token_at < ACCESS_TOKEN_TTL:
             return self._access_token
-        errors = []
-        for domain in ("vk.ru", "vk.com"):
-            cookie = self.session.cookies.get(domain)
-            if not cookie:
-                continue
-            headers = self._headers()
-            headers["Cookie"] = cookie
-            headers["Origin"] = f"https://{domain}"
-            headers["Referer"] = f"https://{domain}/"
-            try:
-                payload = self._post_form(
-                    f"https://login.{domain}/?act=web_token",
-                    {"version": "1", "app_id": VK_APP_ID, "access_token": ""},
-                    headers,
-                )
-            except VkAuthError as exc:
-                errors.append(str(exc))
-                continue
-            token = ((payload.get("data") or {}).get("access_token") or "").strip()
-            if token:
-                self._access_token = token
-                self._access_token_at = now
-                return token
-            errors.append(f"{domain}: {scrub(payload.get('error_info') or payload.get('type'))}")
-        raise VkAuthError("не удалось получить токен VK — войдите заново во вкладке VK"
-                          + (f" ({'; '.join(errors)})" if errors else ""))
+        # Параллельные fetch_all не должны получать токен четыре раза.
+        with self._token_lock:
+            now = time.time()
+            if (self._access_token
+                    and now - self._access_token_at < ACCESS_TOKEN_TTL):
+                return self._access_token
+            errors = []
+            for domain in ("vk.ru", "vk.com"):
+                cookie = self.session.cookies.get(domain)
+                if not cookie:
+                    continue
+                headers = self._headers()
+                headers["Cookie"] = cookie
+                headers["Origin"] = f"https://{domain}"
+                headers["Referer"] = f"https://{domain}/"
+                try:
+                    payload = self._post_form(
+                        f"https://login.{domain}/?act=web_token",
+                        {"version": "1", "app_id": VK_APP_ID, "access_token": ""},
+                        headers,
+                    )
+                except VkAuthError as exc:
+                    errors.append(str(exc))
+                    continue
+                token = ((payload.get("data") or {}).get("access_token") or "").strip()
+                if token:
+                    self._access_token = token
+                    self._access_token_at = time.time()
+                    return token
+                errors.append(f"{domain}: {scrub(payload.get('error_info') or payload.get('type'))}")
+            raise VkAuthError("не удалось получить токен VK — войдите заново во вкладке VK"
+                              + (f" ({'; '.join(errors)})" if errors else ""))
 
     # ── 2. Токен звонка ─────────────────────────────────────────────────────
 

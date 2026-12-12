@@ -121,6 +121,20 @@ def main() -> int:
         notes = prepare_wg_conf(Path(td) / "нет-такого.conf", ["1.2.3.4"])
         check(notes and "не прочитать" in notes[0], "отсутствующий конфиг: заметка")
 
+        # Только чужой хук, без DNS и без bypass: файл всё равно должен
+        # быть перезаписан, иначе PreUp выполнится от root.
+        only_hook = Path(td) / "only-hook.conf"
+        only_hook.write_text(
+            "[Interface]\nPrivateKey = AAAABBBB\nPreUp = evil-only\n\n"
+            "[Peer]\nPublicKey = zzz\nEndpoint = h:1\nAllowedIPs = 0.0.0.0/0\n",
+            encoding="utf-8")
+        prepare_wg_conf(only_hook, [])
+        only_text = only_hook.read_text(encoding="utf-8")
+        check("evil-only" not in only_text,
+              "чужой PreUp удалён и без DNS/bypass")
+        check("PrivateKey = AAAABBBB" in only_text,
+              "приватный ключ не потерян при удалении хука")
+
     print()
     if fails:
         print("ПРОВАЛЕНО:", len(fails), fails)

@@ -33,60 +33,234 @@ fetch() {  # fetch URL OUT — скачать файл (curl или wget)
 }
 
 # ── 1. Зависимости ───────────────────────────────────────────────────────────
+#
+# Проверяем каждую зависимость отдельно: по одной ошибке «не подтянулись»
+# невозможно понять, что именно сломалось (issue #1). WebKit2 бывает 4.1
+# (libsoup3) и 4.0 (libsoup2.4) — версии GI-биндингов обязаны совпадать.
 
-deps_ok() {
-  python3 - <<'PY' >/dev/null 2>&1
-import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("WebKit2", "4.1")
-from gi.repository import Gtk, WebKit2  # noqa: F401
-import requests  # noqa: F401
+detect_mgr() {
+  if command -v pacman >/dev/null 2>&1; then echo pacman
+  elif command -v apt-get >/dev/null 2>&1; then echo apt
+  elif command -v dnf >/dev/null 2>&1; then echo dnf
+  elif command -v zypper >/dev/null 2>&1; then echo zypper
+  fi
+}
+MGR="${QWDTT_PKG_MANAGER:-$(detect_mgr)}"
+
+# Проверка всех Python-зависимостей с человеческим отчётом.
+# Код возврата 1 — чего-то не хватает.
+deps_report() {
+  "$PYTHON" - <<'PY'
+import sys
+
+failures = []
+
+
+def check(label, func):
+    try:
+        detail = func()
+    except Exception as exc:
+        failures.append(label)
+        print(f"  НЕТ  {label}: {type(exc).__name__}: {exc}")
+    else:
+        suffix = f" — {detail}" if detail else ""
+        print(f"  OK   {label}{suffix}")
+
+
+def pygobject():
+    import gi
+    return getattr(gi, "__version__", "")
+
+
+def gtk3():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk  # noqa: F401
+    return ""
+
+
+webkit_version = None
+
+
+def webkit():
+    global webkit_version
+    import gi
+    errors = []
+    for version in ("4.1", "4.0"):
+        try:
+            gi.require_version("WebKit2", version)
+            from gi.repository import WebKit2  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{version}: {exc}")
+            continue
+        webkit_version = version
+        return f"WebKit2 {version}"
+    raise RuntimeError("; ".join(errors))
+
+
+def soup():
+    import gi
+    if webkit_version is None:
+        raise RuntimeError("WebKit2 не найден")
+    version = "3.0" if webkit_version == "4.1" else "2.4"
+    gi.require_version("Soup", version)
+    from gi.repository import Soup  # noqa: F401
+    return f"Soup {version}"
+
+
+def requests_mod():
+    import requests
+    return getattr(requests, "__version__", "")
+
+
+print(f"Python: {sys.executable} {sys.version.split()[0]}")
+check("PyGObject (gi)", pygobject)
+check("GTK 3", gtk3)
+check("WebKit2", webkit)
+check("Soup (libsoup)", soup)
+check("requests", requests_mod)
+sys.exit(1 if failures else 0)
 PY
 }
 
-install_deps() {
-  local mgr=""
-  if command -v pacman >/dev/null 2>&1; then mgr=pacman
-  elif command -v apt-get >/dev/null 2>&1; then mgr=apt
-  elif command -v dnf >/dev/null 2>&1; then mgr=dnf
-  elif command -v zypper >/dev/null 2>&1; then mgr=zypper
+deps_ok() { deps_report >/dev/null 2>&1; }
+
+# Python из PATH может быть pyenv/conda и не видеть apt-шные python3-gi.
+# Ищем интерпретатор, у которого есть все зависимости (Gtk/WebKit/Soup/requests).
+select_python() {
+  local cand
+  for cand in "${QWDTT_PYTHON:-}" "$PYTHON" \
+              "$(command -v python3 2>/dev/null || true)" \
+              /usr/bin/python3 /usr/local/bin/python3; do
+    [ -n "$cand" ] || continue
+    cand="$(command -v "$cand" 2>/dev/null || true)"
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    if PYTHON="$cand" deps_report >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  # Ни один не подходит — вернуть текущий, чтобы отчёт показал причину.
+  printf '%s\n' "$PYTHON"
+}
+
+have_tool() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  [ -x "/usr/bin/$1" ] || [ -x "/usr/sbin/$1" ] || [ -x "/sbin/$1" ]
+}
+
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  else
+    sudo "$@"
   fi
-  [ -n "$mgr" ] || die "не удалось определить пакетный менеджер — установите зависимости вручную (см. README)"
+}
 
-  local -a pkgs=()
-  case "$mgr" in
-    pacman) pkgs=(python python-gobject python-requests gtk3 webkit2gtk-4.1
-                  wireguard-tools openresolv) ;;
-    apt)    pkgs=(python3 python3-gi python3-requests gir1.2-gtk-3.0
-                  gir1.2-webkit2-4.1 wireguard-tools openresolv) ;;
-    dnf)    pkgs=(python3 python3-gobject python3-requests gtk3
-                  webkit2gtk4.1 wireguard-tools openresolv) ;;
-    zypper) pkgs=(python3 python3-gobject python3-requests gtk3
-                  webkit2gtk4_1 wireguard-tools openresolv) ;;
-  esac
-
-  local sudo_cmd=""
-  if [ "$(id -u)" -ne 0 ]; then
-    command -v sudo >/dev/null 2>&1 || die "нужен sudo для установки пакетов"
-    sudo_cmd=sudo
-  fi
-
-  info "Ставлю зависимости: ${pkgs[*]}"
-  case "$mgr" in
-    pacman) $sudo_cmd pacman -S --needed --noconfirm "${pkgs[@]}" ;;
-    apt)    $sudo_cmd apt-get update -qq && $sudo_cmd apt-get install -y -qq "${pkgs[@]}" ;;
-    dnf)    $sudo_cmd dnf install -y "${pkgs[@]}" ;;
-    zypper) $sudo_cmd zypper --non-interactive install "${pkgs[@]}" ;;
+install_pkgs() {
+  local -a pkgs=("$@")
+  info "Ставлю: ${pkgs[*]}"
+  # </dev/null и noninteractive: при `curl … | bash` stdin — это текст
+  # скрипта, и debconf/apt не должны его вычитывать.
+  case "$MGR" in
+    pacman) run_root pacman -S --needed --noconfirm "${pkgs[@]}" </dev/null ;;
+    apt)    run_root env DEBIAN_FRONTEND=noninteractive \
+              apt-get install -y -qq "${pkgs[@]}" </dev/null ;;
+    dnf)    run_root dnf install -y "${pkgs[@]}" </dev/null ;;
+    zypper) run_root zypper --non-interactive install "${pkgs[@]}" </dev/null ;;
+    *)      return 1 ;;
   esac
 }
 
-command -v python3 >/dev/null 2>&1 || die "нет python3 — установите его и запустите скрипт снова"
+install_deps() {
+  [ -n "$MGR" ] || {
+    warn "не удалось определить пакетный менеджер — установите зависимости вручную (см. README)"
+    return 1
+  }
+  if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
+    warn "для установки пакетов нужен sudo"
+    return 1
+  fi
+
+  local -a gui_pkgs=() vpn_pkgs=() webkits=() extra_pkgs=()
+  case "$MGR" in
+    pacman) gui_pkgs=(python python-gobject python-requests gtk3)
+            vpn_pkgs=(wireguard-tools iproute2)
+            webkits=(webkit2gtk-4.1 webkit2gtk-4.0)
+            extra_pkgs=(python-pysocks) ;;
+    apt)    gui_pkgs=(python3 python3-gi python3-requests gir1.2-gtk-3.0)
+            vpn_pkgs=(wireguard-tools iproute2)
+            webkits=(gir1.2-webkit2-4.1 gir1.2-webkit2-4.0)
+            extra_pkgs=(python3-socks) ;;
+    dnf)    gui_pkgs=(python3 python3-gobject python3-requests gtk3)
+            vpn_pkgs=(wireguard-tools iproute)
+            webkits=(webkit2gtk4.1 webkit2gtk4.0)
+            extra_pkgs=(python3-pysocks) ;;
+    zypper) gui_pkgs=(python3 python3-gobject python3-requests gtk3)
+            vpn_pkgs=(wireguard-tools iproute2)
+            webkits=(webkit2gtk4_1 webkit2gtk4_0)
+            extra_pkgs=(python3-PySocks) ;;
+  esac
+
+  # На apt списки пакетов могли устареть: без update пакета 4.1 просто нет.
+  if [ "$MGR" = apt ]; then
+    run_root env DEBIAN_FRONTEND=noninteractive \
+      apt-get update -qq </dev/null ||
+      warn "apt-get update не удался — пробую с текущими списками"
+  fi
+
+  install_pkgs "${gui_pkgs[@]}" || return 1
+
+  local pkg
+  for pkg in "${webkits[@]}"; do
+    if install_pkgs "$pkg"; then
+      break
+    fi
+    warn "пакет $pkg не установился — пробую следующий вариант WebKit"
+  done
+
+  # Без wireguard-tools работает SOCKS5-режим, поэтому это не фатально.
+  install_pkgs "${vpn_pkgs[@]}" ||
+    warn "wireguard-tools/iproute не установились — системный VPN будет недоступен"
+
+  # PySocks нужен только для замера скорости в режиме SOCKS5; его
+  # отсутствие не должно валить установку GUI.
+  if [ "${#extra_pkgs[@]}" -gt 0 ]; then
+    install_pkgs "${extra_pkgs[@]}" ||
+      warn "PySocks не установился — замер скорости в SOCKS5 будет недоступен"
+  fi
+  return 0
+}
+
+if ! command -v python3 >/dev/null 2>&1; then
+  warn "python3 не найден — устанавливаю его вместе с зависимостями"
+  install_deps || true
+  hash -r 2>/dev/null || true
+fi
+command -v python3 >/dev/null 2>&1 ||
+  die "нет python3 — установите python3 и запустите скрипт снова"
+PYTHON="${QWDTT_PYTHON:-$(command -v python3)}"
+PYTHON="$(select_python)"
 
 if deps_ok; then
-  info "Зависимости уже на месте"
+  info "Зависимости уже на месте ($PYTHON)"
 else
-  install_deps
-  deps_ok || die "зависимости не подтянулись — см. README, раздел «Установка»"
+  info "Проверяю, чего не хватает…"
+  deps_report || true
+  if ! install_deps; then
+    warn "установка пакетов завершилась с ошибкой"
+  fi
+  PYTHON="$(select_python)"
+  if deps_ok; then
+    info "Зависимости установлены ($PYTHON)"
+  else
+    deps_report || true
+    die "не хватает зависимостей для $PYTHON. Установите вручную по README, раздел «Установка» (нужны GTK3, WebKit2 4.1 или 4.0, PyGObject и requests)."
+  fi
+fi
+
+if ! have_tool wg-quick || ! have_tool ip; then
+  warn "нет wg-quick или ip: режим «Системный VPN» не заработает, SOCKS5 будет доступен"
 fi
 
 # ── 2. wdtt-client ───────────────────────────────────────────────────────────
@@ -127,11 +301,14 @@ fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR"
 
+APP_Q=$(printf '%q' "$APP_DIR")
+PYTHON_Q=$(printf '%q' "$PYTHON")
+
 cat > "$BIN_DIR/qwdtt-gui" <<LAUNCHER
 #!/usr/bin/env bash
 # qWDTT GUI
-export PYTHONPATH="${APP_DIR}\${PYTHONPATH:+:\$PYTHONPATH}"
-exec python3 -m qwdtt_gui.main "\$@"
+export PYTHONPATH=${APP_Q}\${PYTHONPATH:+:\$PYTHONPATH}
+exec ${PYTHON_Q} -m qwdtt_gui.main "\$@"
 LAUNCHER
 chmod +x "$BIN_DIR/qwdtt-gui"
 
@@ -155,7 +332,24 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) warn "добавьте $BIN_DIR в PATH (~/.bashrc: export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
 esac
-command -v polkit-kde-agent >/dev/null 2>&1 ||
+polkit_agent_ok() {
+  command -v pgrep >/dev/null 2>&1 &&
+    pgrep -f 'polkit.*agent|authentication-agent' >/dev/null 2>&1 && return 0
+  local bin
+  for bin in polkit-kde-agent polkit-kde-authentication-agent-1 \
+             polkit-gnome-authentication-agent-1 \
+             polkit-mate-authentication-agent-1 xfce-polkit lxpolkit; do
+    command -v "$bin" >/dev/null 2>&1 && return 0
+  done
+  local path
+  for path in /usr/lib/polkit-1/polkit-agent-helper-1 \
+              /usr/libexec/polkit-kde-authentication-agent-1 \
+              /usr/lib/polkit-kde-authentication-agent-1; do
+    [ -x "$path" ] && return 0
+  done
+  return 1
+}
+polkit_agent_ok ||
   [ -n "${GNOME_DESKTOP_SESSION_ID:-}" ] ||
   warn "для режима «Системный VPN» нужен polkit-агент с диалогом пароля (KDE: polkit-kde-agent)"
 
