@@ -9,9 +9,10 @@
 #   2. скачивает wdtt-client в ~/.local/bin;
 #   3. кладёт приложение в ~/.local/share/qwdtt-gui
 #      (если скрипт запущен не из клона репозитория);
-#   4. создаёт запускачер ~/.local/bin/qwdtt-gui и ярлык в меню приложений.
+#   4. создаёт запускатель ~/.local/bin/qwdtt-gui и ярлык в меню приложений.
 #
 # Повторный запуск обновляет клиент и приложение, не переустанавливая зависимости.
+# Рабочие данные (куки VK, журнал, run/) при обновлении сохраняются.
 set -euo pipefail
 
 REPO_TARBALL="https://github.com/SlimSleep/qwdtt-linux/archive/refs/heads/main.tar.gz"
@@ -49,6 +50,23 @@ case "${1:-}" in
   *) usage >&2; die "неизвестный параметр: $1" ;;
 esac
 
+app_running() {
+  command -v pgrep >/dev/null 2>&1 || return 1
+  local pid exe
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    case "$exe" in
+      */python*|*/pypy*) return 0 ;;
+    esac
+  done < <(pgrep -f '[q]wdtt_gui[.]main' 2>/dev/null || true)
+  return 1
+}
+
+if app_running; then
+  die "qWDTT запущен — закройте приложение и повторите команду"
+fi
+
 fetch() {  # fetch URL OUT — скачать файл (curl или wget)
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --retry 3 -o "$2" "$1" || die "не удалось скачать $1"
@@ -61,7 +79,8 @@ if [ "$ACTION" = uninstall ]; then
   rm -f -- "$BIN_DIR/wdtt-client" \
            "$BIN_DIR/qwdtt-gui" \
            "$APPS_DIR/qwdtt-gui.desktop"
-  rm -rf -- "$APP_DIR"
+  rm -rf -- "$APP_DIR" "$APP_DIR".update.* "$APP_DIR".backup.* \
+            "$APP_DIR".data.*
   rm -rf -- "$CONFIG_DIR"
   rm -rf -- "$DATA_DIR"
   command -v update-desktop-database >/dev/null 2>&1 &&
@@ -325,10 +344,20 @@ if [ -n "$SCRIPT_DIR" ] && [ -d "$SCRIPT_DIR/qwdtt_gui" ]; then
   APP_DIR="$SCRIPT_DIR"
   info "Приложение из клона: $APP_DIR"
 else
-  info "Обновляю приложение: $APP_DIR"
+  if [ -d "$APP_DIR" ]; then
+    info "Обновляю приложение: $APP_DIR"
+  else
+    info "Устанавливаю приложение: $APP_DIR"
+  fi
   local_tmp="${APP_DIR}.update.$$"
   local_backup="${APP_DIR}.backup.$$"
-  rm -rf -- "$local_tmp" "$local_backup"
+  local_data="${APP_DIR}.data.$$"
+  # Код приложения и рабочие данные живут в одном каталоге. При замене
+  # кода переносим данные отдельно, иначе обновление стирает куки VK,
+  # журнал и запущенные профили.
+  keep_paths=(cookies.sqlite cookies.sqlite-wal cookies.sqlite-shm
+              cookies.sqlite-journal gui.log gui.log.1 crash.log run)
+  rm -rf -- "$local_tmp" "$local_backup" "$local_data"
   mkdir -p "$local_tmp"
   fetch "$REPO_TARBALL" "$local_tmp.tar.gz"
   tar -xz -C "$local_tmp" --strip-components=1 -f "$local_tmp.tar.gz"
@@ -338,14 +367,32 @@ else
     die "архив приложения распаковался не так"
   }
   if [ -d "$APP_DIR" ]; then
+    mkdir -p "$local_data"
+    for name in "${keep_paths[@]}"; do
+      if [ -e "$APP_DIR/$name" ]; then
+        mv "$APP_DIR/$name" "$local_data/$name"
+      fi
+    done
     mv "$APP_DIR" "$local_backup"
   fi
   if mv "$local_tmp" "$APP_DIR"; then
-    rm -rf -- "$local_backup"
+    for name in "${keep_paths[@]}"; do
+      if [ -e "$local_data/$name" ]; then
+        mv "$local_data/$name" "$APP_DIR/$name"
+      fi
+    done
+    rm -rf -- "$local_data" "$local_backup"
   else
     [ ! -d "$APP_DIR" ] || rm -rf -- "$APP_DIR"
     [ ! -d "$local_backup" ] || mv "$local_backup" "$APP_DIR"
-    rm -rf -- "$local_tmp"
+    if [ -d "$local_data" ] && [ -d "$APP_DIR" ]; then
+      for name in "${keep_paths[@]}"; do
+        if [ -e "$local_data/$name" ]; then
+          mv "$local_data/$name" "$APP_DIR/$name"
+        fi
+      done
+    fi
+    rm -rf -- "$local_tmp" "$local_data"
     die "не удалось заменить установку приложения"
   fi
 fi

@@ -36,10 +36,15 @@ check "качает wdtt-client из Releases" grep -q "latest/download/wdtt-cli
 check "качает архив приложения" grep -q "archive/refs/heads/main.tar.gz" install.sh
 check "повторный запуск обновляет клиент" grep -q "Обновляю wdtt-client" install.sh
 check "повторный запуск обновляет приложение" grep -q "Обновляю приложение" install.sh
+check "обновление сохраняет куки VK" grep -q "cookies.sqlite" install.sh
+check "обновление сохраняет журнал" grep -q "gui.log" install.sh
+check "обновление сохраняет рабочие данные" grep -q "crash.log" install.sh
+check "запущенное приложение не даёт обновиться" grep -q "app_running" install.sh
 check "есть явная команда update" grep -q -- "--update" install.sh
 check "есть команда полного удаления" grep -q -- "--uninstall" install.sh
 check "удаление очищает данные" grep -q 'rm -rf -- "$CONFIG_DIR"' install.sh
 check "удаление очищает локальные данные" grep -q 'rm -rf -- "$DATA_DIR"' install.sh
+check "удаление чистит временные каталоги" grep -q '\.backup\.' install.sh
 check "создаёт запускачер" grep -q 'qwdtt_gui.main' install.sh
 check "создаёт .desktop" grep -q "qwdtt-gui.desktop" install.sh
 check "идемпотентен (проверка перед установкой)" grep -q "deps_ok; then" install.sh
