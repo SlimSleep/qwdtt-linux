@@ -23,8 +23,9 @@ from .profiles import (LINK_HELP, Profile, ProfileStore, build_link,  # noqa: E4
                        derived_profile, parse_any_link, parse_links)
 from .theme import apply_theme  # noqa: E402
 from .vkapi import VkAuthError, VkJoiner, VkSession, fetch_all  # noqa: E402
-from .vpn import (WG_QUICK, bypass_ips, check_bypass, interface_exists,  # noqa: E402
-                  prepare_wg_conf, wg_down, wg_up)
+from .vpn import (WG_QUICK, bypass_ips, check_bypass,  # noqa: E402
+                  check_full_tunnel, interface_exists, prepare_wg_conf,
+                  wg_down, wg_up)
 from .webview import VkTab  # noqa: E402
 
 PAGE_CONNECT = 0
@@ -212,7 +213,8 @@ _STATE_COLORS = {
 def _state_kind(text: str) -> str:
     """К какой категории относится строка состояния (см. _set_state)."""
     low = text.lower()
-    if any(k in low for k in ("ошибк", "не удалось")):
+    if any(k in low for k in ("ошибк", "не удалось", "не отвечает",
+                              "нет ответа", "таймаут")):
         return "err"
     if any(k in low for k in ("отключено", "не подключено", "остановлен")):
         return "off"
@@ -223,8 +225,14 @@ def _state_kind(text: str) -> str:
 
 def _pill_text(kind: str, text: str) -> str:
     """Короткий текст плашки: в заголовке нет места для длинных строк."""
-    if kind == "busy" and any(k in text.lower() for k in ("останавл", "выход")):
+    low = text.lower()
+    if kind == "busy" and any(k in low for k in ("останавл", "выход")):
         return "Останавливаю…"
+    if kind == "busy" and any(k in low for k in ("ждём", "ожидан")):
+        return "Ожидание…"
+    if kind == "err" and any(k in low for k in ("не отвечает", "нет ответа",
+                                                "таймаут")):
+        return "Нет ответа"
     return {"off": "Отключено", "busy": "Подключение…",
             "on": "Подключено", "err": "Ошибка"}.get(kind, text)
 
@@ -281,6 +289,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._wg_up_gen = 0            # какому подключению принадлежит подъём
         self._pending_wg_conf: Path | None = None
         self._inflight_vk: set[tuple[str, int]] = set()
+        self._no_reply_logged = False
         self._log_lines: deque[str] = deque(maxlen=500)
         self._form_loading = False
         self._shutting_down = False
@@ -754,6 +763,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.client.connect("captcha", self._on_captcha_request)
         self.client.connect("anon-disabled", self._on_anon_disabled)
         self.client.connect("config-saved", self._on_config_saved)
+        self.client.connect("no-reply", self._on_no_reply)
         self.client.connect("exited", self._on_client_exited)
         self.vk_tab.connect("session-changed", self._on_session_changed)
         self.vk_tab.connect("config-link", self._on_config_link)
@@ -1592,6 +1602,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connecting = True
         self._stopping = False
         self._user_disconnect = False
+        self._no_reply_logged = False
         # Не сбрасываем _wg_up_started: если прошлый wg-quick ещё ждёт
         # пароль, новый запуск должен встать в очередь, а не стартовать
         # параллельно на том же интерфейсе.
@@ -1748,9 +1759,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self.btn_connect.set_sensitive(True)
         self._touch_profile(profile)
         if profile.mode == "vpn":
-            self._set_state("Клиент запущен — ждём WireGuard-конфиг…")
+            self._set_state("Клиент запущен, туннель ещё не поднят — "
+                            "ждём WireGuard-конфиг…")
         else:
-            self._set_state("Клиент запущен — ждём SOCKS5…")
+            self._set_state("Клиент запущен, SOCKS5 ещё не поднят — "
+                            "ждём ответ сервера…")
         self._update_creds_label()
         return False
 
@@ -1775,6 +1788,32 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     # ── События клиента ─────────────────────────────────────────────────────
+
+    def _on_no_reply(self, _client, _line: str) -> bool:
+        """Первый DTLS-таймаут: показать «нет ответа» вместо вечного ожидания.
+
+        Клиент продолжает ретраи и может подключиться позже — состояние
+        станет зелёным, когда придёт wg-turn.conf. Но пользователь должен
+        видеть, что процесса клиента недостаточно для VPN.
+        """
+        if (self._stopping or self._shutting_down or self._wg_we_up
+                or self._no_reply_logged or not self.client.is_running):
+            return False
+        self._no_reply_logged = True
+        self._set_state("Сервер не отвечает — проверьте пароль и "
+                        "серверную часть qWDTT")
+        mode = self._profile.mode if self._profile else "vpn"
+        if mode == "vpn":
+            detail = ("wg-turn не поднят, трафик идёт напрямую — это ещё "
+                      "не подключение.")
+        else:
+            detail = "SOCKS5 не начнёт работать, пока сервер не ответит."
+        self._append_log(
+            f"[GUI] Сервер не ответил на DTLS: {detail} Проверьте, что на VPS "
+            "запущена серверная часть qWDTT (wdtt-server), а не только "
+            "mrtt/csqtt, и что пароль/порт взяты из ключа qWDTT. Затем "
+            "нажмите «Проверить».")
+        return False
 
     def _on_config_saved(self, _client, path: str) -> bool:
         self._append_log(f"[GUI] Конфиг WireGuard сохранён: {path}")
@@ -1811,8 +1850,10 @@ class MainWindow(Gtk.ApplicationWindow):
         bypass_box: list[str] = []
 
         def done(ok: bool, out: str) -> None:
-            if ok and bypass_box:
+            if ok:
                 for note in check_bypass(bypass_box):
+                    GLib.idle_add(self._append_log, note)
+                for note in check_full_tunnel():
                     GLib.idle_add(self._append_log, note)
             GLib.idle_add(self._wg_up_finished, ok, out, gen, conf)
 

@@ -16,6 +16,11 @@ STATS_RE = re.compile(
 
 CONFIG_SAVED_MARK = "[КОНФИГ] Сохранён в wg-turn.conf"
 
+# Клиент не получил ответ сервера на DTLS. Один и тот же текст приходит
+# от каждого воркера, поэтому сигнал нужен один на запуск: GUI покажет
+# «сервер не отвечает» вместо бесконечного «ждём конфиг».
+NO_REPLY_MARK = "WRAP_AUTH_TIMEOUT"
+
 
 class ClientSupervisor(GObject.Object):
     """Один запущенный wdtt-client. Сигналы приходят в главном потоке GLib."""
@@ -33,6 +38,8 @@ class ClientSupervisor(GObject.Object):
         "anon-disabled": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         # клиент сохранил wg-turn.conf (путь)
         "config-saved": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # сервер не ответил на DTLS (строка ошибки клиента)
+        "no-reply": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         # клиент завершился (код возврата)
         "exited": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
     }
@@ -47,6 +54,7 @@ class ClientSupervisor(GObject.Object):
         # уже после нового подключения (иначе «exited» старого клиента
         # сбрасывает состояние свежего).
         self._gen = 0
+        self._no_reply_emitted = False
 
     # ── Запуск / остановка ──────────────────────────────────────────────────
 
@@ -75,6 +83,7 @@ class ClientSupervisor(GObject.Object):
             self.proc = None
             return False
         self._gen += 1
+        self._no_reply_emitted = False
         self.proc = proc
         self._reader = threading.Thread(target=self._read_loop,
                                         args=(proc, self._gen), daemon=True)
@@ -163,6 +172,10 @@ class ClientSupervisor(GObject.Object):
 
         if CONFIG_SAVED_MARK in line and self.cwd is not None:
             self.emit("config-saved", str(self.cwd / "wg-turn.conf"))
+
+        if NO_REPLY_MARK in line and not self._no_reply_emitted:
+            self._no_reply_emitted = True
+            self.emit("no-reply", line)
 
         if line.strip():
             self.emit("line", line)

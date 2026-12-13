@@ -56,11 +56,13 @@ _WG_DROPPED_KEYS = frozenset({
     "saveconfig", "table", "fwmark",
 })
 
-# DoH/UDP DNS, которые wdtt-client использует сам («-go-dns yandex»:
-# 77.88.8.8/77.88.8.1 по UDP, плюс DoH-запасные 1.1.1.1 и 8.8.8.8).
-# Их не должно уносить в туннель: резолвер клиента нужен ему ещё до
-# того, как туннель начнёт реально пропускать трафик.
-EXTRA_BYPASS_IPS = ("77.88.8.8", "77.88.8.1", "1.1.1.1", "8.8.8.8")
+# UDP DNS, который wdtt-client использует сам («-go-dns yandex»:
+# 77.88.8.8/77.88.8.1). Его не должно уносить в туннель: резолвер клиента
+# нужен ему ещё до того, как туннель начнёт реально пропускать трафик.
+# 1.1.1.1/8.8.8.8 сюда сознательно НЕ входят: иначе проверка «какой у меня
+# IP» через 1.1.1.1/cdn-cgi/trace или 8.8.8.8 шла бы мимо VPN и показывала
+# домашний адрес. DoH до них при необходимости пройдёт через туннель.
+EXTRA_BYPASS_IPS = ("77.88.8.8", "77.88.8.1")
 
 _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
@@ -326,6 +328,29 @@ def check_bypass(ips: list[str]) -> list[str]:
                      "туннеля (" + ", ".join(good) + ")")
     return notes
 
+
+
+def check_full_tunnel(probe: str = "9.9.9.9") -> list[str]:
+    """После подъёма: проверить, что обычный трафик идёт в wg-turn.
+
+    `9.9.9.9` выбран потому, что он не входит в обходные адреса. Если
+    сервер прислал AllowedIPs уже/шире, чем 0.0.0.0/0, это сразу видно
+    в журнале — не нужно догадываться, почему браузер показывает IP
+    провайдера.
+    """
+    try:
+        proc = subprocess.run([IP, "-4", "route", "get", probe],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    line = ((proc.stdout or "").strip().splitlines() or [""])[0]
+    if proc.returncode != 0 or not line:
+        return [f"[GUI] маршрут по умолчанию: не проверить {probe} "
+                f"({line or 'нет вывода'})"]
+    if f"dev {IFACE}" in line:
+        return [f"[GUI] полный туннель: {probe} → {IFACE}"]
+    return [f"[GUI] ВНИМАНИЕ: {probe} идёт мимо {IFACE}: {line} — "
+            "проверьте AllowedIPs и маршруты"]
 
 
 def _root_cmd() -> list[str]:

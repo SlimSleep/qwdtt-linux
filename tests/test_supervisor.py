@@ -19,7 +19,8 @@ from qwdtt_gui.vkapi import VkJoiner  # noqa: E402
 
 events: list[tuple[str, tuple]] = []
 sup = ClientSupervisor()
-for name in ("line", "stats", "vk-auth", "captcha", "config-saved", "exited"):
+for name in ("line", "stats", "vk-auth", "captcha", "config-saved",
+             "no-reply", "exited"):
     sup.connect(name, lambda _c, *args, _n=name: events.append((_n, args)))
 
 loop = GLib.MainLoop()
@@ -61,6 +62,8 @@ def worker() -> None:
         mode, uri, token = [e for e in events if e[0] == "captcha"][0][1]
         check(mode == "auto" and uri.startswith("https://"), f"формат капчи: {mode} {uri[:30]}")
         check(sup.send("CAPTCHA_RESULT|token123"), "CAPTCHA_RESULT записан")
+    check(wait_for(lambda: has("no-reply")),
+          "получен no-reply (WRAP_AUTH_TIMEOUT)")
     check(wait_for(lambda: has("config-saved")), "получен config-saved")
     check(wait_for(lambda: any("CAPTCHA_RESULT|" in (e[1][0] if e[0] == "line" else "")
                                for e in events)), "заглушка получила CAPTCHA_RESULT")

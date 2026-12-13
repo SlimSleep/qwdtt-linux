@@ -15,9 +15,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import qwdtt_gui.vpn as vpn  # noqa: E402
 from qwdtt_gui.vpn import (  # noqa: E402
-    _hook_down, _hook_up, _is_ipv4, bypass_file, clear_bypass_routes,
-    prepare_wg_conf, read_bypass, sanitize_hooks,
+    EXTRA_BYPASS_IPS, _hook_down, _hook_up, _is_ipv4, bypass_file,
+    check_full_tunnel, clear_bypass_routes, prepare_wg_conf, read_bypass,
+    sanitize_hooks,
 )
 
 fails: list[str] = []
@@ -116,6 +118,31 @@ def main() -> int:
               "невалидные IP не попали в shell-фрагмент")
         check(clear_bypass_routes([]) == "", "пустой список → пустой фрагмент")
         check(clear_bypass_routes(None) == "", "None → пустой фрагмент")
+
+        # ── проверка «полный туннель» ────────────────────────────────────
+        check("1.1.1.1" not in EXTRA_BYPASS_IPS and
+              "8.8.8.8" not in EXTRA_BYPASS_IPS,
+              "публичные DNS не создают дыру в туннеле")
+        check("77.88.8.8" in EXTRA_BYPASS_IPS,
+              "DNS клиента (yandex) остаётся в обходе")
+
+        fake = Path(td) / "fake-ip"
+        fake.write_text("#!/bin/sh\necho '9.9.9.9 dev wg-turn table 51820 src 10.8.0.2'\n",
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        old_ip = vpn.IP
+        try:
+            vpn.IP = str(fake)
+            notes = check_full_tunnel()
+            check(any("полный туннель" in n for n in notes),
+                  "обычный трафик виден в wg-turn")
+            fake.write_text("#!/bin/sh\necho '9.9.9.9 via 192.168.0.1 dev eth0'\n",
+                            encoding="utf-8")
+            notes = check_full_tunnel()
+            check(any("ВНИМАНИЕ" in n for n in notes),
+                  "маршрут мимо wg-turn даёт предупреждение")
+        finally:
+            vpn.IP = old_ip
 
         # ── битый файл не должен ронять подготовку ───────────────────────
         notes = prepare_wg_conf(Path(td) / "нет-такого.conf", ["1.2.3.4"])
