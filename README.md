@@ -261,6 +261,7 @@ GUI открывает страницу капчи во вкладке VK и в�
 python3 tests/test_supervisor.py   # супервизор: статистика, creds, капча, STOP
 python3 tests/test_profiles.py     # ссылки: VK-URL, хеш, qwdtt://, wdtt://, сообщение бота
 python3 tests/test_vkapi.py        # битый vk-session.json и права на куки
+python3 tests/test_logs.py         # вычистка паролей, device-id и хешей из журнала
 python3 tests/test_vpn.py          # wg-turn.conf: чужие хуки, права, IP в shell
 python3 tests/test_theme.py        # CSS темы парсится GTK (иначе молча всё ломается)
 bash tests/test_install.sh         # install.sh: синтаксис и шаги установки
@@ -271,9 +272,13 @@ bash tests/test_install.sh         # install.sh: синтаксис и шаги 
 
 ## Безопасность
 
-* **Журнал без секретов**: строка запуска клиента пишется с вырезанными
-  `-password`, `-vk`, `-device-id`, `-vk-creds-file`; то же вырезается из
-  любой строки журнала (включая вывод клиента) и из старых `gui.log`.
+* **Журнал без секретов**: из строки запуска клиента вырезаются
+  `-password`, `-vk`, `-device-id`, `-vk-creds-file`; из вывода клиента и
+  любых других строк — `Device ID: …`, `VK_AUTH_REQUIRED|…`,
+  `TURN_CREDS|…` и `PrivateKey = …`. То же делается при старте со старыми
+  `gui.log`/`gui.log.1`. Адрес сервера, имя профиля и публичный ключ
+  WireGuard остаются: они нужны для диагностики и не являются секретами,
+  но перед публикацией лога их можно скрыть вручную.
   Права журнала `0600`, ротация после 512 КБ, буфер на экране обрезается
   до 500 строк — сессия на часы не растягивает память.
 * **Файлы с секретами** (`profiles.json`, `vk-session.json`,
@@ -315,6 +320,13 @@ bash tests/test_install.sh         # install.sh: синтаксис и шаги 
   «wg-turn поднят», а при подключении переподнимет его заново.
 
 ## Что нового
+
+### 1.04
+
+* **Журнал очищается от device-id и служебных строк VK**: `Device ID: …`,
+  `VK_AUTH_REQUIRED|…`, `TURN_CREDS|…` и `PrivateKey = …` больше не
+  попадают в `gui.log`; старые журналы чистятся при запуске.
+* Версия `1.04` видна в нижней строке состояния.
 
 ### 1.03
 

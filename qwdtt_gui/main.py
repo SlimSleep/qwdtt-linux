@@ -60,6 +60,7 @@ def _enable_crash_log() -> None:
         if CRASH_FILE.exists() and CRASH_FILE.stat().st_size > 256 * 1024:
             CRASH_FILE.unlink()
         fh = open(CRASH_FILE, "a", encoding="utf-8", buffering=1)
+        paths.restrict(CRASH_FILE)
         faulthandler.enable(file=fh, all_threads=True)
     except (OSError, ValueError):
         pass
@@ -97,11 +98,20 @@ _SECRET_ARG_RE = re.compile(
     r"(-password|-vk-creds-file|-vk|-device-id)([ \t]+)([^\s]+)")
 # Клиент в diag-режиме умеет печатать конфиг целиком, а там приватный ключ.
 _PRIVATE_KEY_RE = re.compile(r"(PrivateKey[ \t]*[:=][ \t]*)\S+")
+# Клиент печатает device-id отдельной строкой, а это постоянный
+# идентификатор машины — ему не место в журнале, который пересылают.
+_DEVICE_ID_RE = re.compile(
+    r'(?i)(\bdevice[ _-]?id\b)("?\s*[:=]\s*"?)([A-Za-z0-9][A-Za-z0-9_-]{7,})')
+# На случай, если протокольная строка с хешем звонка всё же попадёт в лог:
+# у TURN_CREDS после хеша ещё base64 с логином/паролем TURN.
+_VK_PROTOCOL_RE = re.compile(r"\b(VK_AUTH_REQUIRED|TURN_CREDS)\|[^\s]*")
 
 
 def _scrub_text(text: str) -> str:
     """Убрать секреты из строки, которая уйдёт в журнал."""
     text = _SECRET_ARG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}…", text)
+    text = _DEVICE_ID_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}…", text)
+    text = _VK_PROTOCOL_RE.sub(r"\1|…", text)
     return _PRIVATE_KEY_RE.sub(r"\1…", text)
 
 
