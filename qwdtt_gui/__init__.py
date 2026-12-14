@@ -1,2 +1,2 @@
 # qWDTT GUI — настольная обёртка над wdtt-client (GTK3 + WebKit2).
-__version__ = "1.05"
+__version__ = "1.06"

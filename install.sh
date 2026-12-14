@@ -454,4 +454,4 @@ polkit_agent_ok ||
   warn "для режима «Системный VPN» нужен polkit-агент с диалогом пароля (KDE: polkit-kde-agent)"
 
 info "Готово. Запуск: qwdtt-gui (или из меню приложений — «qWDTT»)"
-info "Для подключения нужен VPS с серверной частью qWDTT (wdtt-server) и ключ от неё — подробности в README."
+info "Для подключения нужен VPS с серверной частью qWDTT (wdtt-server): адрес, DTLS-порт и пароль доступа — подробности в README."

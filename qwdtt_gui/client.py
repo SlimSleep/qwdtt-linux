@@ -21,15 +21,25 @@ CONFIG_SAVED_MARK = "[КОНФИГ] Сохранён в wg-turn.conf"
 # «сервер не отвечает» вместо бесконечного «ждём конфиг».
 NO_REPLY_MARK = "WRAP_AUTH_TIMEOUT"
 
-# Сервер может закрыть relay/config-сессию до ответа без WRAP_AUTH_TIMEOUT.
-# Такие сообщения означают то же самое для GUI: сервер не установил
-# рабочее соединение и wg-turn.conf не появится.
+# Сервер может закрыть relay-сессию до ответа без WRAP_AUTH_TIMEOUT.
+# «Ошибка конфига: EOF» обрабатывается отдельным сигналом config-failed:
+# там уже был DTLS и причина другая. Эти строки — запасной вариант для
+# воркеров, которые не дошли до запроса конфига.
 NO_REPLY_MARKS = (
     NO_REPLY_MARK,
-    "Ошибка конфига: чтение ответа конфига: EOF",
     "Ошибка Reader: EOF",
     "transport reader: EOF",
 )
+
+# Сервер принял DTLS, но закрыл сессию до выдачи wg-turn.conf. Клиент
+# печатает это на каждом воркере, поэтому сигнал — один на запуск:
+# иначе GUI так и останется на «ждём конфиг».
+CONFIG_ERROR_MARK = "Ошибка конфига"
+
+# Сервер явно отказал в доступе (неверный пароль, привязка к другому
+# устройству, лимит). Клиент печатает это как FATAL_AUTH; GUI должен
+# показать причину, а не общее «нет конфига».
+AUTH_ERROR_MARK = "FATAL_AUTH"
 
 
 class ClientSupervisor(GObject.Object):
@@ -50,6 +60,10 @@ class ClientSupervisor(GObject.Object):
         "config-saved": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         # сервер не ответил на DTLS (строка ошибки клиента)
         "no-reply": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # сервер ответил, но закрыл сессию без wg-turn.conf
+        "config-failed": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        # сервер отклонил пароль/устройство (FATAL_AUTH)
+        "auth-error": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         # клиент завершился (код возврата)
         "exited": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
     }
@@ -65,6 +79,8 @@ class ClientSupervisor(GObject.Object):
         # сбрасывает состояние свежего).
         self._gen = 0
         self._no_reply_emitted = False
+        self._config_failed_emitted = False
+        self._auth_error_emitted = False
 
     # ── Запуск / остановка ──────────────────────────────────────────────────
 
@@ -94,6 +110,8 @@ class ClientSupervisor(GObject.Object):
             return False
         self._gen += 1
         self._no_reply_emitted = False
+        self._config_failed_emitted = False
+        self._auth_error_emitted = False
         self.proc = proc
         self._reader = threading.Thread(target=self._read_loop,
                                         args=(proc, self._gen), daemon=True)
@@ -187,6 +205,14 @@ class ClientSupervisor(GObject.Object):
             if any(mark in line for mark in NO_REPLY_MARKS):
                 self._no_reply_emitted = True
                 self.emit("no-reply", line)
+
+        if AUTH_ERROR_MARK in line:
+            if not self._auth_error_emitted:
+                self._auth_error_emitted = True
+                self.emit("auth-error", line)
+        elif CONFIG_ERROR_MARK in line and not self._config_failed_emitted:
+            self._config_failed_emitted = True
+            self.emit("config-failed", line)
 
         if line.strip():
             self.emit("line", line)

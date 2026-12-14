@@ -214,7 +214,8 @@ def _state_kind(text: str) -> str:
     """К какой категории относится строка состояния (см. _set_state)."""
     low = text.lower()
     if any(k in low for k in ("ошибк", "не удалось", "не отвечает",
-                              "нет ответа", "таймаут")):
+                              "нет ответа", "таймаут", "не выдал",
+                              "не выдаёт", "отклон")):
         return "err"
     if any(k in low for k in ("отключено", "не подключено", "остановлен")):
         return "off"
@@ -233,6 +234,10 @@ def _pill_text(kind: str, text: str) -> str:
     if kind == "err" and any(k in low for k in ("не отвечает", "нет ответа",
                                                 "таймаут")):
         return "Нет ответа"
+    if kind == "err" and "отклон" in low:
+        return "Отказ"
+    if kind == "err" and "конфиг" in low:
+        return "Нет конфига"
     return {"off": "Отключено", "busy": "Подключение…",
             "on": "Подключено", "err": "Ошибка"}.get(kind, text)
 
@@ -290,6 +295,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._pending_wg_conf: Path | None = None
         self._inflight_vk: set[tuple[str, int]] = set()
         self._no_reply_logged = False
+        self._config_failed_logged = False
+        self._auth_error_logged = False
         self._log_lines: deque[str] = deque(maxlen=500)
         self._form_loading = False
         self._shutting_down = False
@@ -764,6 +771,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.client.connect("anon-disabled", self._on_anon_disabled)
         self.client.connect("config-saved", self._on_config_saved)
         self.client.connect("no-reply", self._on_no_reply)
+        self.client.connect("config-failed", self._on_config_failed)
+        self.client.connect("auth-error", self._on_auth_error)
         self.client.connect("exited", self._on_client_exited)
         self.vk_tab.connect("session-changed", self._on_session_changed)
         self.vk_tab.connect("config-link", self._on_config_link)
@@ -1603,6 +1612,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._stopping = False
         self._user_disconnect = False
         self._no_reply_logged = False
+        self._config_failed_logged = False
+        self._auth_error_logged = False
         # Не сбрасываем _wg_up_started: если прошлый wg-quick ещё ждёт
         # пароль, новый запуск должен встать в очередь, а не стартовать
         # параллельно на том же интерфейсе.
@@ -1816,6 +1827,52 @@ class MainWindow(Gtk.ApplicationWindow):
             "запущена серверная часть qWDTT (wdtt-server), а не только "
             "mrtt/csqtt, и что пароль/порт взяты из ключа qWDTT. Затем "
             "нажмите «Проверить».")
+        return False
+
+    def _on_config_failed(self, _client, line: str) -> bool:
+        """Сервер принял DTLS, но закрыл сессию до выдачи wg-turn.conf.
+
+        Это не «нет ответа»: рукопожатие прошло, значит VK/TURN и ключ
+        WRAP подошли. Но команду GETCONF peer не обработал и закрыл
+        соединение. Так ведёт себя не только wdtt-server с отказом в
+        доступе, но и любой другой DTLS-сервис на этом порту (например,
+        mrtt/csqtt), поэтому в журнал пишем конкретные шаги проверки.
+        """
+        if (self._stopping or self._shutting_down or self._wg_we_up
+                or self._config_failed_logged or not self.client.is_running):
+            return False
+        self._config_failed_logged = True
+        self._set_state("Сервер принял DTLS, но не выдал конфиг — "
+                        "проверьте, что это wdtt-server")
+        self._append_log(
+            "[GUI] Сервер принял DTLS, но закрыл сессию, не выдав "
+            f"wg-turn.conf: {line.strip()[:160]}. wg-turn не поднят, трафик "
+            "идёт напрямую. Проверьте на VPS: 1) на этом UDP-порту слушает "
+            "именно wdtt-server: sudo ss -lunp | grep :ПОРТ; 2) в журнале "
+            "сервера есть запрос GETCONF: sudo journalctl -u wdtt -n 200 "
+            "--no-pager (имя службы может отличаться). Если порт занят "
+            "mrtt/csqtt или другим DTLS-сервисом, он завершит рукопожатие, "
+            "но не знает команду qWDTT — освободите порт или укажите порт "
+            "qWDTT. Если слушает wdtt-server, частая причина — пароль "
+            "привязан к другому устройству или исчерпан лимит устройств.")
+        return False
+
+    def _on_auth_error(self, _client, line: str) -> bool:
+        """Сервер явно отклонил доступ (FATAL_AUTH) — показать причину."""
+        if (self._stopping or self._shutting_down or self._wg_we_up
+                or self._auth_error_logged or not self.client.is_running):
+            return False
+        self._auth_error_logged = True
+        reason = line.strip()
+        if "|" in reason:
+            reason = reason.split("|", 1)[0].strip()
+        self._set_state("Доступ отклонён — проверьте пароль и привязку "
+                        "устройства")
+        self._append_log(
+            f"[GUI] Сервер отклонил подключение: {reason[:200]}. Это ответ "
+            "именно wdtt-server (не таймаут и не обрыв). Проверьте пароль "
+            "доступа в профиле и лимит устройств для этого пароля в боте "
+            "qWDTT; при смене пароля обновите профиль.")
         return False
 
     def _on_config_saved(self, _client, path: str) -> bool:

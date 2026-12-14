@@ -20,7 +20,7 @@ from qwdtt_gui.vkapi import VkJoiner  # noqa: E402
 events: list[tuple[str, tuple]] = []
 sup = ClientSupervisor()
 for name in ("line", "stats", "vk-auth", "captcha", "config-saved",
-             "no-reply", "exited"):
+             "no-reply", "config-failed", "auth-error", "exited"):
     sup.connect(name, lambda _c, *args, _n=name: events.append((_n, args)))
 
 loop = GLib.MainLoop()
@@ -66,9 +66,19 @@ def worker() -> None:
           "получен no-reply (WRAP_AUTH_TIMEOUT)")
     if has("no-reply"):
         line = [e for e in events if e[0] == "no-reply"][0][1][0]
-        check("чтение ответа конфига: EOF" in line,
-              f"no-reply распознал EOF-конфиг ({line})")
+        check("WRAP_AUTH_TIMEOUT" in line,
+              f"no-reply — это именно таймаут DTLS ({line})")
     check(wait_for(lambda: has("config-saved")), "получен config-saved")
+    check(wait_for(lambda: has("config-failed")), "получен config-failed")
+    if has("config-failed"):
+        line = [e for e in events if e[0] == "config-failed"][0][1][0]
+        check("чтение ответа конфига: EOF" in line,
+              f"config-failed распознал EOF-конфиг ({line})")
+    check(len([e for e in events if e[0] == "config-failed"]) == 1,
+          "config-failed не дублируется")
+    check(wait_for(lambda: has("auth-error")), "получен auth-error")
+    check(len([e for e in events if e[0] == "auth-error"]) == 1,
+          "auth-error не дублируется")
     check(wait_for(lambda: any("CAPTCHA_RESULT|" in (e[1][0] if e[0] == "line" else "")
                                for e in events)), "заглушка получила CAPTCHA_RESULT")
     check(wait_for(lambda: has("stats") and
