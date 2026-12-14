@@ -64,6 +64,10 @@ def worker() -> None:
         check(sup.send("CAPTCHA_RESULT|token123"), "CAPTCHA_RESULT записан")
     check(wait_for(lambda: has("no-reply")),
           "получен no-reply (WRAP_AUTH_TIMEOUT)")
+    if has("no-reply"):
+        line = [e for e in events if e[0] == "no-reply"][0][1][0]
+        check("чтение ответа конфига: EOF" in line,
+              f"no-reply распознал EOF-конфиг ({line})")
     check(wait_for(lambda: has("config-saved")), "получен config-saved")
     check(wait_for(lambda: any("CAPTCHA_RESULT|" in (e[1][0] if e[0] == "line" else "")
                                for e in events)), "заглушка получила CAPTCHA_RESULT")

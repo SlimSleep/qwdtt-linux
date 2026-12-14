@@ -1800,8 +1800,11 @@ class MainWindow(Gtk.ApplicationWindow):
                 or self._no_reply_logged or not self.client.is_running):
             return False
         self._no_reply_logged = True
-        self._set_state("Сервер не отвечает — проверьте пароль и "
-                        "серверную часть qWDTT")
+        if "чтение ответа конфига: EOF" in _line or "Reader: EOF" in _line:
+            reason = "сервер оборвал ответ/конфиг"
+        else:
+            reason = "сервер не отвечает на DTLS"
+        self._set_state("Нет рабочего VPN — проверьте пароль и сервер")
         mode = self._profile.mode if self._profile else "vpn"
         if mode == "vpn":
             detail = ("wg-turn не поднят, трафик идёт напрямую — это ещё "
@@ -1809,7 +1812,7 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             detail = "SOCKS5 не начнёт работать, пока сервер не ответит."
         self._append_log(
-            f"[GUI] Сервер не ответил на DTLS: {detail} Проверьте, что на VPS "
+            f"[GUI] {reason}: {detail} Проверьте, что на VPS "
             "запущена серверная часть qWDTT (wdtt-server), а не только "
             "mrtt/csqtt, и что пароль/порт взяты из ключа qWDTT. Затем "
             "нажмите «Проверить».")
@@ -2014,8 +2017,11 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._shutting_down:
             return False
         if not self._user_disconnect and not self._stopping:
-            self._set_state("Клиент остановлен"
-                            + ("" if code == 0 else f" (код {code})"))
+            if self._no_reply_logged:
+                self._set_state("Нет рабочего VPN — проверьте сервер")
+            else:
+                self._set_state("Клиент остановлен"
+                                + ("" if code == 0 else f" (код {code})"))
             if code != 0:
                 _error_dialog(self, "Клиент завершился",
                               f"wdtt-client вернул код {code}. Подробности — во "

@@ -21,6 +21,16 @@ CONFIG_SAVED_MARK = "[КОНФИГ] Сохранён в wg-turn.conf"
 # «сервер не отвечает» вместо бесконечного «ждём конфиг».
 NO_REPLY_MARK = "WRAP_AUTH_TIMEOUT"
 
+# Сервер может закрыть relay/config-сессию до ответа без WRAP_AUTH_TIMEOUT.
+# Такие сообщения означают то же самое для GUI: сервер не установил
+# рабочее соединение и wg-turn.conf не появится.
+NO_REPLY_MARKS = (
+    NO_REPLY_MARK,
+    "Ошибка конфига: чтение ответа конфига: EOF",
+    "Ошибка Reader: EOF",
+    "transport reader: EOF",
+)
+
 
 class ClientSupervisor(GObject.Object):
     """Один запущенный wdtt-client. Сигналы приходят в главном потоке GLib."""
@@ -173,9 +183,10 @@ class ClientSupervisor(GObject.Object):
         if CONFIG_SAVED_MARK in line and self.cwd is not None:
             self.emit("config-saved", str(self.cwd / "wg-turn.conf"))
 
-        if NO_REPLY_MARK in line and not self._no_reply_emitted:
-            self._no_reply_emitted = True
-            self.emit("no-reply", line)
+        if not self._no_reply_emitted:
+            if any(mark in line for mark in NO_REPLY_MARKS):
+                self._no_reply_emitted = True
+                self.emit("no-reply", line)
 
         if line.strip():
             self.emit("line", line)
