@@ -30,6 +30,7 @@ while time.time() < deadline:
     if line.startswith("CAPTCHA_RESULT|"):
         break
 
+print("[ВОРКЕР #1] Ошибка конфига: чтение ответа конфига: EOF", flush=True)
 print("WRAP_AUTH_TIMEOUT: DTLS timeout, пароль/WRAP не подтверждён", flush=True)
 print("[КОНФИГ] Сохранён в wg-turn.conf", flush=True)
 print("[СТАТИСТИКА] Активных: 5 | Трафик: 2.50 МБ | ↓2.00 МБ / ↑0.50 МБ", flush=True)
