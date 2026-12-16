@@ -23,8 +23,8 @@ from .profiles import (LINK_HELP, Profile, ProfileStore, build_link,  # noqa: E4
                        derived_profile, parse_any_link, parse_links)
 from .theme import apply_theme  # noqa: E402
 from .vkapi import VkAuthError, VkJoiner, VkSession, fetch_all  # noqa: E402
-from .vpn import (WG_QUICK, bypass_ips, check_bypass,  # noqa: E402
-                  check_full_tunnel, interface_exists, prepare_wg_conf,
+from .vpn import (WG_QUICK, bypass_ips, check_routing,  # noqa: E402
+                  interface_exists, prepare_wg_conf, read_dns_servers,
                   wg_down, wg_up)
 from .webview import VkTab  # noqa: E402
 
@@ -294,6 +294,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._wg_up_gen = 0            # какому подключению принадлежит подъём
         self._pending_wg_conf: Path | None = None
         self._inflight_vk: set[tuple[str, int]] = set()
+        self._transport_override = ""  # временный TURN-транспорт (авто-повтор TCP)
+        self._transport_retried = False
+        self._transport_retrying = False
+        self._config_received = False
         self._no_reply_logged = False
         self._config_failed_logged = False
         self._auth_error_logged = False
@@ -722,10 +726,22 @@ class MainWindow(Gtk.ApplicationWindow):
         advanced.attach(self.entry_turn_port, 1, 3, 1, 1)
 
         self.combo_turn_tp = Gtk.ComboBoxText()
-        for v, t in (("", "авто (udp)"), ("udp", "udp"), ("tcp", "tcp")):
+        for v, t in (("", "авто (udp → tcp)"), ("udp", "udp"), ("tcp", "tcp")):
             self.combo_turn_tp.append(v, t)
+        self.combo_turn_tp.set_tooltip_text(
+            "Транспорт до TURN-релея VK.\n"
+            "«авто»: сначала UDP, при DTLS-таймауте один повтор через TCP.\n"
+            "TCP помогает при блокировках UDP, но обычно медленнее.")
         advanced.attach(_dim(Gtk.Label(label="Транспорт:", xalign=0)), 2, 3, 1, 1)
         advanced.attach(self.combo_turn_tp, 3, 3, 1, 1)
+
+        self.chk_dns_tunnel = Gtk.CheckButton(label="DNS через туннель")
+        self.chk_dns_tunnel.set_tooltip_text(
+            "Подменять системный DNS на DNS из конфига сервера (обычно "
+            "1.1.1.1). Так DNS-запросы не уходят к провайдеру/роутеру "
+            "мимо VPN. Если в локальной сети есть свой DNS с именами "
+            "устройств, выключите.")
+        advanced.attach(self.chk_dns_tunnel, 0, 4, 4, 1)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for label, handler, css in (
@@ -1066,6 +1082,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.entry_dns.set_text(p.go_dns)
             self.entry_turn_port.set_text(p.turn_port)
             self.combo_turn_tp.set_active_id(p.turn_transport or "")
+            self.chk_dns_tunnel.set_active(p.dns_tunnel)
             self.radio_vpn.set_active(p.mode != "socks")
             self.radio_socks.set_active(p.mode == "socks")
         finally:
@@ -1088,6 +1105,7 @@ class MainWindow(Gtk.ApplicationWindow):
         p.go_dns = self.entry_dns.get_text().strip() or "yandex"
         p.turn_port = self.entry_turn_port.get_text().strip()
         p.turn_transport = self.combo_turn_tp.get_active_id() or ""
+        p.dns_tunnel = self.chk_dns_tunnel.get_active()
         p.mode = "socks" if self.radio_socks.get_active() else "vpn"
         return p
 
@@ -1466,7 +1484,8 @@ class MainWindow(Gtk.ApplicationWindow):
             given = getattr(profile, "_from_link", set())
             for f in ("workers", "listen_port", "mode", "socks_addr",
                       "account_per_hash", "obfs", "go_dns",
-                      "turn_port", "turn_transport", "diag_key"):
+                      "turn_port", "turn_transport", "dns_tunnel",
+                      "diag_key"):
                 if f in given:
                     setattr(target, f, getattr(profile, f))
             if profile.name and "name" in given:
@@ -1578,8 +1597,9 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             self._connect()
 
-    def _connect(self) -> None:
-        profile = self._current_profile()
+    def _connect(self, auto_retry: bool = False) -> None:
+        profile = (self._profile if auto_retry and self._profile is not None
+                   else self._current_profile())
         if profile is None:
             _error_dialog(self, "Нет профиля", "Создайте профиль во вкладке «Профили».")
             return
@@ -1607,10 +1627,16 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self._ensure_vk_session():
             return
 
+        if not auto_retry:
+            self._transport_retried = False
+            self._transport_override = ""
+        self._transport_retrying = auto_retry
+        transport = self._transport_override or profile.turn_transport
         self._profile = profile
         self._connecting = True
         self._stopping = False
         self._user_disconnect = False
+        self._config_received = False
         self._no_reply_logged = False
         self._config_failed_logged = False
         self._auth_error_logged = False
@@ -1623,10 +1649,34 @@ class MainWindow(Gtk.ApplicationWindow):
         self._set_state("Получение TURN-creds…")
         self._append_log(f"[GUI] Подключение: {profile.name} ({profile.peer}), "
                          f"режим {profile.mode}")
-        threading.Thread(target=self._prefetch_worker, args=(profile, gen),
-                         daemon=True).start()
+        if transport == "tcp":
+            if auto_retry:
+                self._append_log(
+                    "[GUI] Повтор с TURN через TCP: он надёжнее при "
+                    "блокировках UDP, но обычно медленнее.")
+            else:
+                self._append_log(
+                    "[GUI] TURN через TCP: надёжнее при блокировках, но "
+                    "обычно медленнее UDP. Если скорость низкая, выберите "
+                    "«авто (udp → tcp)» или «udp».")
+        elif not transport:
+            self._append_log(
+                "[GUI] TURN-транспорт: авто (UDP; при таймауте DTLS — "
+                "один повтор через TCP).")
+        hash_count = 1 if profile.auto_call else len(profile.hash_list())
+        if hash_count:
+            effective = min(profile.workers,
+                            profile.account_per_hash * hash_count)
+            if effective < profile.workers:
+                self._append_log(
+                    f"[GUI] Потоков: запрошено {profile.workers}, будет "
+                    f"{effective} — в режиме аккаунта VK не больше "
+                    f"{profile.account_per_hash} на одну ссылку.")
+        threading.Thread(target=self._prefetch_worker,
+                         args=(profile, gen, transport), daemon=True).start()
 
-    def _prefetch_worker(self, profile: Profile, gen: int) -> None:
+    def _prefetch_worker(self, profile: Profile, gen: int,
+                         transport: str = "") -> None:
         hashes = profile.hash_list()
         try:
             self.joiner.session = self.vk_tab.get_session() or self.joiner.session
@@ -1669,7 +1719,7 @@ class MainWindow(Gtk.ApplicationWindow):
         except OSError:
             pass
 
-        argv = self._build_argv(profile, hashes, creds_file)
+        argv = self._build_argv(profile, hashes, creds_file, transport)
         GLib.idle_add(self._start_client, argv, run_dir, profile, gen)
 
     def _auto_call_creds(self, profile: Profile) -> tuple[str, dict]:
@@ -1726,7 +1776,12 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     @staticmethod
-    def _build_argv(profile: Profile, hashes: list[str], creds_file: Path) -> list[str]:
+    def _build_argv(profile: Profile, hashes: list[str], creds_file: Path,
+                    turn_transport: str | None = None) -> list[str]:
+        """argv клиента. turn_transport переопределяет транспорт профиля
+        (нужно для разового авто-повтора UDP → TCP)."""
+        transport = (profile.turn_transport if turn_transport is None
+                     else turn_transport)
         argv = [
             str(paths.CLIENT_BIN),
             "-peer", profile.peer,
@@ -1745,8 +1800,8 @@ class MainWindow(Gtk.ApplicationWindow):
         ]
         if profile.turn_port:
             argv += ["-port", profile.turn_port]
-        if profile.turn_transport:
-            argv += ["-turn-transport", profile.turn_transport]
+        if transport:
+            argv += ["-turn-transport", transport]
         if profile.mode == "socks":
             argv += ["-socks", profile.socks_addr]
         return argv
@@ -1762,9 +1817,11 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self.client.start(argv, run_dir):
             if gen == self._connect_gen:
                 self._connecting = False
+                self._transport_retrying = False
                 self.btn_connect.set_sensitive(True)
                 self._set_state("Не удалось запустить клиент")
             return False
+        self._transport_retrying = False
         self._connecting = False
         self._set_connect_mode(True)
         self.btn_connect.set_sensitive(True)
@@ -1791,6 +1848,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if gen != self._connect_gen:
             return False           # ошибка устаревшей попытки
         self._connecting = False
+        self._transport_retrying = False
         self.btn_connect.set_sensitive(True)
         self._set_connect_mode(False)
         self._set_state("Ошибка подключения")
@@ -1799,6 +1857,63 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     # ── События клиента ─────────────────────────────────────────────────────
+
+    def _maybe_retry_transport(self) -> bool:
+        """Авто-транспорт: после DTLS-таймаута один раз перезапустить с TCP.
+
+        Срабатывает только для профилей с пустым turn_transport («авто»):
+        явные «udp» и «tcp» пользователь выбрал сам. Повторяем один раз за
+        подключение; после config-failed/auth-error не вызывается.
+        """
+        if getattr(self, "_transport_retrying", False):
+            return False
+        profile = getattr(self, "_profile", None)
+        if profile is None or getattr(profile, "turn_transport", "") != "":
+            return False
+        if (getattr(self, "_transport_override", "")
+                or getattr(self, "_transport_retried", False)
+                or getattr(self, "_config_received", False)
+                or getattr(self, "_wg_up_started", False)
+                or self._wg_we_up):
+            return False
+        self._transport_retried = True
+        self._transport_retrying = True
+        self._append_log(
+            "[GUI] UDP не получил конфиг (DTLS-таймаут) — один раз "
+            "пробую TURN через TCP. TCP надёжнее при блокировках, но "
+            "обычно медленнее.")
+        self._set_state("UDP не прошёл — пробую TCP…")
+        try:
+            self.btn_connect.set_sensitive(False)
+        except AttributeError:
+            pass
+        self._stopping = True          # старый клиент уже не должен слать события
+        self._connect_gen += 1
+        retry_gen = self._connect_gen
+
+        def worker() -> None:
+            try:
+                self.client.stop(timeout=6)
+            finally:
+                GLib.idle_add(self._finish_transport_retry, retry_gen)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _finish_transport_retry(self, retry_gen: int) -> bool:
+        if self._shutting_down or retry_gen != self._connect_gen:
+            self._transport_retrying = False
+            return False
+        self._stopping = False
+        self._transport_override = "tcp"
+        self._transport_retrying = True
+        self._connect(auto_retry=True)
+        if not self._connecting:
+            # Проверка профиля не прошла — не оставляем кнопку выключенной.
+            self._transport_retrying = False
+            self.btn_connect.set_sensitive(True)
+            self._set_state("Отключено")
+        return False
 
     def _on_no_reply(self, _client, _line: str) -> bool:
         """Первый DTLS-таймаут: показать «нет ответа» вместо вечного ожидания.
@@ -1809,7 +1924,9 @@ class MainWindow(Gtk.ApplicationWindow):
         """
         if (self._stopping or self._shutting_down or self._wg_we_up
                 or self._no_reply_logged or self._config_failed_logged
-                or self._auth_error_logged or not self.client.is_running):
+                or self._auth_error_logged
+                or getattr(self, "_config_received", False)
+                or not self.client.is_running):
             return False
         self._no_reply_logged = True
         if "чтение ответа конфига: EOF" in _line or "Reader: EOF" in _line:
@@ -1828,6 +1945,9 @@ class MainWindow(Gtk.ApplicationWindow):
             "запущена серверная часть qWDTT (wdtt-server), а не только "
             "mrtt/csqtt, и что адрес, порт и пароль доступа указаны верно. "
             "Затем нажмите «Проверить».")
+        retry = getattr(self, "_maybe_retry_transport", None)
+        if retry is not None:
+            retry()
         return False
 
     def _on_config_failed(self, _client, line: str) -> bool:
@@ -1881,6 +2001,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if (self._stopping or self._shutting_down
                 or not self.client.is_running):
             return False
+        self._config_received = True
         if self._profile is None or self._profile.mode != "vpn":
             if self._profile is not None and self._profile.mode == "socks":
                 self._set_state(f"SOCKS5 активен: {self._profile.socks_addr}")
@@ -1907,14 +2028,17 @@ class MainWindow(Gtk.ApplicationWindow):
         self._pending_wg_conf = None
         self._set_state("Поднимаем wg-quick — введите пароль root…")
         gen = self._connect_gen
-        peer = self._profile.peer if self._profile else ""
+        profile = self._profile
+        peer = profile.peer if profile else ""
+        dns_tunnel = profile.dns_tunnel if profile else True
+        socks_addr = profile.socks_addr if profile else ""
         bypass_box: list[str] = []
+        dns_box: list[str] = []
 
         def done(ok: bool, out: str) -> None:
             if ok:
-                for note in check_bypass(bypass_box):
-                    GLib.idle_add(self._append_log, note)
-                for note in check_full_tunnel():
+                for note in check_routing(peer, bypass_box, dns_box,
+                                          dns_tunnel, socks_addr):
                     GLib.idle_add(self._append_log, note)
             GLib.idle_add(self._wg_up_finished, ok, out, gen, conf)
 
@@ -1922,7 +2046,10 @@ class MainWindow(Gtk.ApplicationWindow):
             # Резолв peer и правка конфига — вне GTK-потока: DNS может ждать.
             bypass, bnotes = bypass_ips(conf, peer)
             bypass_box[:] = bypass
-            for note in bnotes + prepare_wg_conf(conf, bypass):
+            notes = bnotes + prepare_wg_conf(conf, bypass,
+                                             dns_tunnel=dns_tunnel)
+            dns_box[:] = read_dns_servers(conf)
+            for note in notes:
                 GLib.idle_add(self._append_log, note)
             wg_up(conf, done)
 
@@ -2074,7 +2201,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._append_log(f"[GUI] Клиент завершился (код {code})")
         if self._shutting_down:
             return False
-        if not self._user_disconnect and not self._stopping:
+        retrying = getattr(self, "_transport_retrying", False)
+        if not self._user_disconnect and not self._stopping and not retrying:
             if self._no_reply_logged:
                 self._set_state("Нет рабочего VPN — проверьте сервер")
             else:
@@ -2096,7 +2224,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     f"[GUI] туннель снят: {'ok' if ok else out.strip()[:200]}"))
 
             wg_down(conf, done)
-        if not self._stopping:
+        if not self._stopping and not retrying:
             self._set_connect_mode(False)
             self.btn_connect.set_sensitive(True)
             self._connecting = False
@@ -2109,6 +2237,8 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._stopping = True
         self._user_disconnect = True
+        self._transport_retrying = False
+        self._transport_override = ""
         self._connect_gen += 1        # отменяем prefetch/старый wg-quick
         self._pending_wg_conf = None
         was_up = self._wg_we_up
@@ -2151,6 +2281,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _finish_disconnect(self) -> bool:
         self._stopping = False
+        self._connecting = False
+        self._transport_retrying = False
         self._set_connect_mode(False)
         self.btn_connect.set_sensitive(True)
         self._set_state("Отключено")
@@ -2231,6 +2363,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._transport_retrying = False
         self._connect_gen += 1        # отменяем prefetch
         self._pending_wg_conf = None
         self.btn_connect.set_sensitive(False)

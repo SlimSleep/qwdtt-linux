@@ -278,6 +278,14 @@ def main() -> int:
     check("auto_call_hash сохраняется", auto2.auto_call_hash == HASH)
     check("auto_call_id сохраняется", auto2.auto_call_id == "call-id")
     check("auto_call по умолчанию выключен", default_profile().auto_call is False)
+    check("DNS через туннель по умолчанию включён",
+          default_profile().dns_tunnel is True)
+    dns_off = Profile(name="dns-off", peer="h:1", password="pw",
+                      dns_tunnel=False)
+    check("dns_tunnel=False сохраняется",
+          Profile.from_dict(dns_off.to_dict()).dns_tunnel is False)
+    check("derived наследует dns_tunnel",
+          derived_profile(dns_off, "Ещё").dns_tunnel is False)
     check("derived наследует auto_call",
           derived_profile(auto, "Ещё").auto_call is True)
     check("derived не наследует auto_call_hash",

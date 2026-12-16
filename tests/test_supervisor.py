@@ -85,6 +85,105 @@ def worker() -> None:
     check("ключа qWDTT" not in text and "адрес, порт и пароль" in text,
           "GUI: в no-reply нет устаревшей фразы про ключ")
 
+    # ── авто-транспорт: UDP, при DTLS-таймауте один повтор TCP ──────────
+    from qwdtt_gui.profiles import Profile
+    p_tp = Profile(name="tp", peer="h:1", password="pw")
+    argv_auto = MainWindow._build_argv(p_tp, ["H"], Path("/tmp/creds"), "")
+    check("-turn-transport" not in argv_auto,
+          "авто: клиенту не передаётся -turn-transport (UDP)")
+    argv_tcp = MainWindow._build_argv(p_tp, ["H"], Path("/tmp/creds"), "tcp")
+    check("-turn-transport" in argv_tcp and
+          argv_tcp[argv_tcp.index("-turn-transport") + 1] == "tcp",
+          "авто-повтор передаёт -turn-transport tcp")
+
+    class FakeButton:
+        def __init__(self) -> None:
+            self.sensitive = True
+
+        def set_sensitive(self, value: bool) -> None:
+            self.sensitive = value
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.stopped = 0
+            self.is_running = True
+
+        def stop(self, timeout: float = 6.0) -> None:
+            self.stopped += 1
+
+    class RetryWin:
+        def __init__(self, transport: str = "", **flags) -> None:
+            self._profile = SimpleNamespace(mode="vpn",
+                                            turn_transport=transport)
+            self._transport_retried = False
+            self._transport_retrying = False
+            self._transport_override = ""
+            self._config_received = False
+            self._wg_up_started = False
+            self._wg_we_up = False
+            self._stopping = False
+            self._shutting_down = False
+            self._connecting = False
+            self._connect_gen = 7
+            self._no_reply_logged = False
+            self._config_failed_logged = False
+            self._auth_error_logged = False
+            self.btn_connect = FakeButton()
+            self.client = FakeClient()
+            self.logs: list[str] = []
+            self.states: list[str] = []
+            self.connects: list[bool] = []
+            self.restart_seen = threading.Event()
+            for key, value in flags.items():
+                setattr(self, key, value)
+
+        def _append_log(self, text: str) -> None:
+            self.logs.append(text)
+
+        def _set_state(self, text: str) -> None:
+            self.states.append(text)
+
+        def _connect(self, auto_retry: bool = False) -> None:
+            self.connects.append(auto_retry)
+            if auto_retry:
+                self._connecting = True
+            self.restart_seen.set()
+
+    RetryWin._maybe_retry_transport = MainWindow._maybe_retry_transport
+    RetryWin._finish_transport_retry = MainWindow._finish_transport_retry
+
+    rw = RetryWin("")
+    check(rw._maybe_retry_transport(), "авто: DTLS-таймаут запускает повтор")
+    check(rw.restart_seen.wait(3.0),
+          "авто: повтор доходит до _connect(auto_retry=True)")
+    check(rw.connects == [True], "авто: _connect вызван с auto_retry=True")
+    check(rw._transport_override == "tcp" and rw.client.stopped == 1
+          and not rw._stopping, "авто: старый клиент остановлен, транспорт tcp")
+    check(any("TCP" in line for line in rw.logs),
+          "авто: журнал объясняет переключение на TCP")
+    check(not rw.btn_connect.sensitive,
+          "авто: кнопка остаётся выключенной до запуска клиента")
+
+    for transport, name in (("udp", "явный udp"), ("tcp", "явный tcp")):
+        rw_x = RetryWin(transport)
+        check(not rw_x._maybe_retry_transport()
+              and rw_x.client.stopped == 0
+              and not rw_x._transport_retried,
+              f"{name}: авто-повтор не запускается")
+
+    rw_cfg = RetryWin("", _config_received=True)
+    check(not rw_cfg._maybe_retry_transport(),
+          "авто: после полученного конфига повтора нет")
+    rw_done = RetryWin("", _transport_retried=True)
+    check(not rw_done._maybe_retry_transport(),
+          "авто: повтор не запускается дважды")
+
+    rw_nr = RetryWin("")
+    MainWindow._on_no_reply(rw_nr, None,
+                            "WRAP_AUTH_TIMEOUT: DTLS timeout")
+    check(rw_nr.restart_seen.wait(3.0),
+          "авто: no-reply запускает перезапуск с TCP")
+
     check(wait_for(lambda: has("stats")), "получена статистика")
     check(wait_for(lambda: has("vk-auth")), "получен VK_AUTH_REQUIRED")
     if has("vk-auth"):

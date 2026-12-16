@@ -77,7 +77,10 @@ class Profile:
     obfs: str = "audio"                    # audio | video
     go_dns: str = "yandex"
     turn_port: str = ""                    # пусто = порт из creds VK
-    turn_transport: str = ""               # пусто = udp
+    turn_transport: str = ""               # пусто = авто: udp, таймаут → 1 повтор tcp
+    # В системном VPN: подменять системный DNS на DNS из конфига сервера.
+    # Иначе запросы идут к роутеру/провайдеру мимо туннеля (утечка DNS).
+    dns_tunnel: bool = True
     diag_key: str = ""
     device_ids: dict = field(default_factory=dict)
     # Когда профиль последний раз реально использовался для подключения.
@@ -474,7 +477,7 @@ _BARE_HASH_RE = re.compile(r"^[A-Za-z0-9_\-]{16,}$")
 _INHERIT_FIELDS = (
     "peer", "password", "workers", "listen_port", "mode", "socks_addr",
     "account_per_hash", "obfs", "go_dns", "turn_port", "turn_transport",
-    "auto_call",
+    "dns_tunnel", "auto_call",
 )
 
 LINK_HELP = (
