@@ -201,18 +201,25 @@ class ClientSupervisor(GObject.Object):
         if CONFIG_SAVED_MARK in line and self.cwd is not None:
             self.emit("config-saved", str(self.cwd / "wg-turn.conf"))
 
-        if not self._no_reply_emitted:
-            if any(mark in line for mark in NO_REPLY_MARKS):
-                self._no_reply_emitted = True
-                self.emit("no-reply", line)
-
         if AUTH_ERROR_MARK in line:
             if not self._auth_error_emitted:
                 self._auth_error_emitted = True
                 self.emit("auth-error", line)
-        elif CONFIG_ERROR_MARK in line and not self._config_failed_emitted:
-            self._config_failed_emitted = True
-            self.emit("config-failed", line)
+        elif CONFIG_ERROR_MARK in line:
+            if not self._config_failed_emitted:
+                self._config_failed_emitted = True
+                self.emit("config-failed", line)
+
+        # Общий «нет ответа» не нужен, если уже есть точная причина:
+        # отказ доступа или закрытие сессии после принятого DTLS. Иначе
+        # через ~150 мс после config-failed клиент печатает transport
+        # reader: EOF и GUI показывает вторую, менее точную ошибку.
+        if (not self._no_reply_emitted
+                and not self._config_failed_emitted
+                and not self._auth_error_emitted
+                and any(mark in line for mark in NO_REPLY_MARKS)):
+            self._no_reply_emitted = True
+            self.emit("no-reply", line)
 
         if line.strip():
             self.emit("line", line)

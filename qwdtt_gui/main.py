@@ -1808,7 +1808,8 @@ class MainWindow(Gtk.ApplicationWindow):
         видеть, что процесса клиента недостаточно для VPN.
         """
         if (self._stopping or self._shutting_down or self._wg_we_up
-                or self._no_reply_logged or not self.client.is_running):
+                or self._no_reply_logged or self._config_failed_logged
+                or self._auth_error_logged or not self.client.is_running):
             return False
         self._no_reply_logged = True
         if "чтение ответа конфига: EOF" in _line or "Reader: EOF" in _line:
@@ -1825,8 +1826,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._append_log(
             f"[GUI] {reason}: {detail} Проверьте, что на VPS "
             "запущена серверная часть qWDTT (wdtt-server), а не только "
-            "mrtt/csqtt, и что пароль/порт взяты из ключа qWDTT. Затем "
-            "нажмите «Проверить».")
+            "mrtt/csqtt, и что адрес, порт и пароль доступа указаны верно. "
+            "Затем нажмите «Проверить».")
         return False
 
     def _on_config_failed(self, _client, line: str) -> bool:
