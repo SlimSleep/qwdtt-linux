@@ -157,7 +157,12 @@ def _dns_up_hook(servers: list[str],
         f'cp -a {rc} {bak} 2>/dev/null || {{ '
         'echo "[GUI] DNS: не удалось сохранить резерв resolv.conf — не меняю" >&2; '
         'exit 0; }; fi; '
-        f'{{ echo "{DNS_MARKER}"; '
+        # Файл помечаем комментарием DNS_MARKER, но сам символ «#» в хуке
+        # писать нельзя: wg-quick из Debian 12 срезает строку по первому «#»
+        # даже внутри кавычек (`stripped="${line%%\#*}"`), PostUp обрывается
+        # на `echo "` → eval: unexpected EOF. Поэтому решётку печатает printf
+        # восьмеричным кодом \043.
+        f'{{ printf "\\043 {DNS_MARKER[2:]}\\n"; '
         'for s in $dns; do echo "nameserver $s"; done; } '
         f'> {rc} 2>/dev/null || {{ '
         'echo "[GUI] DNS: не удалось обновить /etc/resolv.conf" >&2; '

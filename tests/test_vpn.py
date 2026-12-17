@@ -223,6 +223,16 @@ def main() -> int:
         up_hook = _dns_up_hook(["1.1.1.1", "1.0.0.1"], resolv_conf=rc,
                                backup=bak)
         down_hook = _dns_down_hook(resolv_conf=rc, backup=bak)
+        # Регрессия 1.08: wg-quick в Debian режет строку по первому «#»
+        # (stripped="${line%%\#*}") даже внутри кавычек, и PostUp с
+        # комментарием # qwdtt-gui обрывался → eval: unexpected EOF.
+        hooks = [up_hook, down_hook,
+                 _hook_up(["1.2.3.4"]), _hook_down(["1.2.3.4"])]
+        check(all("#" not in h and h.split("#", 1)[0] == h for h in hooks),
+              "в хуках нет # (старый wg-quick не обрезает строку)")
+        check(subprocess.run(["sh", "-n", "-c", up_hook]).returncode == 0
+              and subprocess.run(["sh", "-n", "-c", down_hook]).returncode == 0,
+              "shell-синтаксис DNS-хуков корректен")
         p = subprocess.run(["/bin/sh", "-c", up_hook], capture_output=True,
                            text=True, env=env)
         check(p.returncode == 0 and "DNS через туннель" in p.stderr,
